@@ -9,6 +9,8 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
 ### Migration
 
 - Rebuild the whole SPK and upgrade it through Package Center. The bridge image, nginx
@@ -161,7 +163,8 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 
 - A browser that reset a WebSocket while the app was still starting no longer stops the bridge.
 
-[Unreleased]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.2...HEAD
+[Unreleased]: https://github.com/moritzfl/synology-docker-bridge/compare/0.5.0...HEAD
+[0.5.0]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.2...0.5.0
 [0.4.2]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.1...0.4.2
 [0.4.1]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.0...0.4.1
 [0.4.0]: https://github.com/moritzfl/synology-docker-bridge/compare/0.3.0...0.4.0
