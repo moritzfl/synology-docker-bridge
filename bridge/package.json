@@ -9,9 +9,6 @@
     "start": "node src/server.mjs",
     "test": "node --test"
   },
-  "dependencies": {
-    "http-proxy": "^1.18.1"
-  },
   "engines": {
     "node": ">=22"
   }

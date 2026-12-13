@@ -59,7 +59,7 @@ Requirements: Node.js 22 or newer (26 LTS recommended for development), Docker w
 and `rsvg-convert` for SVG icons (`brew install librsvg`).
 
 ```sh
-(cd bridge && npm ci)
+npm ci
 npm test
 node packaging/generate.mjs --config examples/nginx/app.json --check
 node packaging/generate.mjs --config examples/nginx/app.json
@@ -539,4 +539,6 @@ logs the version it was built from at startup (`framework`, e.g. `0.3.0+<commit>
 
 MIT License, see [LICENSE](LICENSE).
 
-Dependency monitoring: CI audits both npm lockfiles and scans the rebuilt bridge image weekly. The runtime still uses `http-proxy` 1.18.x, which sees little upstream maintenance; audit results alone do not establish proxy safety.
+The bridge uses Node's built-in HTTP client and streams for HTTP and WebSocket traffic.
+It has no runtime npm dependencies. CI audits the npm lockfiles and scans the rebuilt
+bridge image weekly.

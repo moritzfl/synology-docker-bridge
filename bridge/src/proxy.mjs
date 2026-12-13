@@ -1,5 +1,5 @@
 import http from "node:http";
-import httpProxy from "http-proxy";
+import { createRelay } from "./relay.mjs";
 import { createAuthenticator } from "./auth.mjs";
 import { dropDsmCookies, publicCookieHeader, scopeCookies, withoutDsmCookies } from "./cookies.mjs";
 import { publicTarget } from "./public.mjs";
@@ -23,10 +23,7 @@ const auth = createAuthenticator(config);
 // A WebSocket that no HTTP request follows still has to end when its session does.
 setInterval(() => auth.sweep(), 60_000).unref();
 
-const proxy = httpProxy.createProxyServer({
-  target: `http://127.0.0.1:${config.internalPort}`,
-  ws: true,
-});
+const forward = createRelay({ port: config.internalPort, responsePolicy, onError: proxyError });
 
 function stripFrameHeaders(headers, prefix = "", request = null) {
   if (prefix && headers.location && String(headers.location).startsWith("/")) {
@@ -44,26 +41,6 @@ function responsePolicy(proxyResponse, request) {
   const dropped = dropDsmCookies(proxyResponse.headers, config.sessionCookieBase);
   if (dropped.length) log("warn", "app cookies named like DSM's were dropped", { dropped });
 }
-proxy.on("proxyRes", (upstream, request, response) => {
-  responsePolicy(upstream, request);
-  if (response.destroyed) upstream.destroy();
-  else response.once("close", () => upstream.destroy());
-});
-proxy.on("proxyReq", (outgoing, request, response) => {
-  if (response.destroyed) outgoing.destroy();
-  else response.once("close", () => outgoing.destroy());
-});
-// http-proxy writes both 101 and rejected upgrades directly, bypassing proxyRes.
-// proxyReqWs runs before its response and upgrade listeners are registered.
-proxy.on("proxyReqWs", (outgoing, request, client) => {
-  outgoing.once("response", (response) => responsePolicy(response, request));
-  outgoing.once("upgrade", (response, upstream) => {
-    responsePolicy(response, request);
-    if (client.destroyed) upstream.destroy();
-    else client.once("close", () => upstream.destroy());
-  });
-  client.once("close", () => outgoing.destroy());
-});
 
 /**
  * A visitor without a session on one of the app's public paths: no identity headers, and of the
@@ -129,7 +106,7 @@ function pageText(request, key) {
   return PAGE_TEXTS[pageLanguage(request)][key].replaceAll("{app}", config.appTitle);
 }
 
-proxy.on("error", (error, request, response) => {
+function proxyError(error, request, response) {
   log("warn", "proxy error", { error: error.message });
   if (response && !response.headersSent && response.writeHead) {
     response.writeHead(502, {
@@ -152,7 +129,7 @@ proxy.on("error", (error, request, response) => {
   } else if (response && response.destroy) {
     response.destroy();
   }
-});
+}
 
 /**
  * Neutral page for the bridge's own responses. It must not carry any app branding: the bridge
@@ -352,7 +329,7 @@ async function publicHandler(request, response) {
         makeAnonymous(request);
         request.url = target;
         request._bridgePrefix = "";
-        proxy.web(request, response);
+        forward(request, response);
         return;
       }
       unauthorized(response, request);
@@ -381,7 +358,7 @@ async function publicHandler(request, response) {
     // Keep the backend rooted at / so unmodified OCI images do not need to
     // know about the DSM package subpath.
     request._bridgeFrame = identity.frame;
-    proxy.web(request, response);
+    forward(request, response);
   } catch (error) {
     log("warn", "public request failed", { error: error.message });
     if (!response.headersSent) {
@@ -409,18 +386,20 @@ function anonymousHandler(request, response) {
   }
   makeAnonymous(request);
   request.url = target;
-  proxy.web(request, response);
+  forward(request, response);
 }
 
-async function upgradeHandler(request, socket, head) {
+function upgradeHandler(request, socket, head) {
   try {
+    if (request.method !== "GET" || request.headers.upgrade?.toLowerCase() !== "websocket")
+      return socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
     const identity = auth.authenticate(request);
     if (!identity) {
       const target = ownPublicTarget(request);
       if (target) {
         makeAnonymous(request);
         request.url = target;
-        proxy.ws(request, socket, head);
+        forward(request, socket, head);
         return;
       }
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
@@ -442,7 +421,8 @@ async function upgradeHandler(request, socket, head) {
     }
     const untrack = auth.track(identity.key, () => socket.destroy());
     socket.once("close", untrack);
-    proxy.ws(request, socket, head);
+    request._bridgeFrame = identity.frame;
+    forward(request, socket, head);
   } catch (error) {
     log("warn", "websocket authentication failed", { error: error.message });
     socket.destroy();
@@ -453,7 +433,7 @@ const route = config.ownOrigin ? "/__app" : "/__proxy";
 async function startProxy(port) {
   const server = http.createServer((request, response) => {
     const url = requestUrl(request.url);
-    if (!url) {
+    if (!url || !request.headers.host) {
       sendJson(response, 400, { error: "bad request" });
       return;
     }
@@ -474,14 +454,12 @@ async function startProxy(port) {
     sendJson(response, 404, { error: "not found" });
   });
   server.on("upgrade", (request, socket, head) => {
-    // Node hands the socket over without its own error handler, and http-proxy adds one only
-    // once the app accepts the upgrade. A browser that gives up while the app is still starting
-    // resets the socket, which would otherwise end the bridge.
+    // A browser can reset the socket before the app accepts the upgrade.
     socket.on("error", (error) => {
       log("debug", "websocket client error", { error: error.message });
     });
     const url = requestUrl(request.url);
-    if (!url) {
+    if (!url || !request.headers.host) {
       socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       return;
     }

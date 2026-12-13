@@ -48,7 +48,7 @@ function request(address, route, headers = {}, body) {
   });
 }
 
-async function fixture(t, { own = false, output = false, starting = false } = {}) {
+async function fixture(t, { own = false, output = false, starting = false, backend } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "br-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hostRoot = path.join(dir, "share");
@@ -103,7 +103,7 @@ async function fixture(t, { own = false, output = false, starting = false } = {}
     socket.on("end", () => socket.end());
     if (req.url === "/reject") socket.end();
   });
-  const internal = await listen(t, app);
+  const internal = await listen(t, backend || app);
   const reserve = net.createServer();
   const port = await listen(t, reserve);
   await new Promise((resolve) => reserve.close(resolve));
@@ -353,6 +353,112 @@ for (const own of [false, true])
       assert.equal((await web(base + "/echo", { cookie: second })).status, 401);
     },
   );
+
+test(
+  "the proxy streams a chunked upload and reply without waiting for either to finish",
+  { timeout: 15000 },
+  async (t) => {
+    const backend = http.createServer((req, res) => {
+      assert.equal(req.method, "POST");
+      assert.equal(req.url, "/free?q=a%2Bb");
+      assert.equal(req.headers.host, "nas:4387");
+      assert.equal(req.headers["x-hop"], undefined);
+      res.writeHead(200, {
+        Connection: "x-private",
+        "X-Private": "hop",
+        "Content-Type": "application/octet-stream",
+      });
+      req.pipe(res);
+    });
+    const { address, headers } = await fixture(t, { own: true, backend });
+    const req = http.request({
+      ...address,
+      method: "POST",
+      path: "/__app/free?q=a%2Bb",
+      headers: { ...headers, connection: "X-Hop", "x-hop": "client" },
+    });
+    t.after(() => req.destroy());
+    const first = Buffer.from([0, 0xff, 0x80, 1]);
+    const rest = Buffer.alloc(256 * 1024, 0xc3);
+    req.write(first);
+    const [res] = await once(req, "response");
+    assert.equal(res.headers["x-private"], undefined);
+    const received = [];
+    for await (const chunk of res) {
+      if (!received.length) req.end(rest);
+      received.push(chunk);
+    }
+    assert.deepEqual(Buffer.concat(received), Buffer.concat([first, rest]));
+  },
+);
+
+test(
+  "WebSocket relay preserves early bytes, binary traffic and rejected response bodies",
+  { timeout: 15000 },
+  async (t) => {
+    const backend = http.createServer();
+    backend.on("upgrade", (req, socket, head) => {
+      socket.on("error", () => {});
+      if (req.url.endsWith("?reject")) {
+        socket.end(
+          "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n0\r\n\r\n",
+        );
+        return;
+      }
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: demo\r\n\r\n\x82\x01\xff",
+        "latin1",
+      );
+      socket.write(head);
+      socket.pipe(socket);
+    });
+    const { address } = await fixture(t, { own: true, backend });
+    const client = net.connect(address);
+    t.after(() => client.destroy());
+    const start = (suffix) =>
+      `GET /__app/free${suffix} HTTP/1.1\r\nHost: nas:4387\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`;
+    const frame = "\x82\x81\x00\x01\x02\x03\xfe";
+    client.write(start("") + frame, "latin1");
+    let text = "";
+    for await (const chunk of client) {
+      text += chunk.toString("latin1");
+      if (text.endsWith(frame + frame)) break;
+      if (text.endsWith(frame)) client.write(frame, "latin1");
+    }
+    assert.match(text, /sec-websocket-protocol: demo\r\n/i);
+    assert.equal(text.split("\r\n\r\n")[1], "\x82\x01\xff" + frame + frame);
+    const rejected = net.connect(address);
+    t.after(() => rejected.destroy());
+    rejected.write(start("?reject"));
+    let reply = "";
+    for await (const chunk of rejected) reply += chunk;
+    assert.match(reply, /^HTTP\/1.1 403 Forbidden/);
+    assert.doesNotMatch(reply, /transfer-encoding/i);
+    assert.ok(reply.endsWith("\r\n\r\nnope"));
+  },
+);
+
+test(
+  "a broken app response returns a localized 502 and the next request still works",
+  { timeout: 15000 },
+  async (t) => {
+    const backend = http.createServer((req, res) => {
+      if (req.url.endsWith("?reset")) return req.socket.destroy();
+      if (req.url.endsWith("?invalid")) return req.socket.end("HTTP/1.1 000 Error\r\n\r\n");
+      res.writeHead(302, { Location: "/next" });
+      res.end();
+    });
+    const { web } = await fixture(t, { backend });
+    for (const reason of ["reset", "invalid"]) {
+      const result = await web(`/__public/free?${reason}`, { "accept-language": "de" });
+      assert.equal(result.status, 502);
+      assert.match(result.text, /antwortet noch nicht/);
+    }
+    const redirect = await web("/__public/free");
+    assert.equal(redirect.status, 302);
+    assert.equal(redirect.headers.location, "/webman/3rdparty/demo/public/next");
+  },
+);
 
 test("a folder change reserves the package until the app has restarted", linux, async (t) => {
   const { control, engine } = await fixture(t, { output: true });
