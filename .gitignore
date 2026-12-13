@@ -1,4 +1,5 @@
 node_modules/
+bridge/rename-exclusive
 packaging/dist/
 .playwright-cli/
 .DS_Store

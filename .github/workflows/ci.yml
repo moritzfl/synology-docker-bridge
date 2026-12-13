@@ -32,6 +32,7 @@ jobs:
       - run: npm ci --prefix bridge --ignore-scripts
       - run: npm audit --prefix bridge --audit-level=high
       - run: shellcheck -s sh -S error packaging/templates/scripts/* packaging/templates/ui/*.sh packaging/templates/ui/*.cgi
+      - run: cc -Os -Wall -Werror -o bridge/rename-exclusive bridge/rename-exclusive.c
       - run: npm test
       - name: Validate example package configurations
         run: |

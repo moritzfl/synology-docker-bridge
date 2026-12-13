@@ -502,6 +502,9 @@ function buildBridge(config, platform, skip) {
   run("docker", [
     "buildx",
     "build",
+    // Security fixes for the pinned Alpine release can predate a new base image.
+    "--no-cache-filter",
+    "runtime",
     "--platform",
     platform,
     "--provenance=false",
