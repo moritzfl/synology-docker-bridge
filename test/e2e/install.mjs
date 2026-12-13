@@ -11,6 +11,15 @@ for (const spk of process.argv.slice(2)) {
   let result;
   try {
     upload(spk, remote);
+    if (process.env.E2E_PRELOAD_IMAGES === "1") {
+      // Under software emulation the DSM worker can fail on a cold import of large images.
+      // Warm Docker's layer cache from the verified upload, then install the original SPK.
+      log(`${info.id}: preloading embedded images`);
+      guest(
+        `set -o pipefail; tar -xOf '${remote}' package.tgz | tar -xzOf - image.tar | docker load`,
+        1_800_000,
+      );
+    }
     result = guest(`synopkg install '${remote}' 2>&1`, 1_800_000).trim();
   } finally {
     guest(`rm -f '${remote}'`);

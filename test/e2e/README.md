@@ -65,6 +65,10 @@ installs under emulation.
 - Guest commands need a full `PATH` for Synology tools; `lib.mjs` sets it.
 - The first start after installing loads the embedded images; under emulation (`KVM=N` on Apple
   Silicon) that takes a few minutes.
+- If Package Center reports `Import failed: .../image.tar` for a large image under emulation,
+  run `E2E_PRELOAD_IMAGES=1 node install.mjs <file.spk>`. This streams the images from the
+  checksum-verified upload into the guest's Docker engine before installing the same SPK.
+  Record this as a warm-cache install. Leave the option unset to test a cold import.
 - The rights test creates a unique non-admin user and group per run and removes them and
   their privilege rules in cleanup. The access test skips existing package ACLs and checks
   that removing its grant restores the original rules.
