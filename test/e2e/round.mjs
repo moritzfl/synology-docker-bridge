@@ -3,7 +3,7 @@
 // Usage: node round.mjs <first.spk> [<second.spk>...]
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { HTTP, HTTPS, guest, logger, packageInfo } from "./lib.mjs";
+import { HTTP, HTTPS, guest, logger, packageInfo, vmContainer } from "./lib.mjs";
 
 const spks = process.argv.slice(2);
 if (spks.length === 0) {
@@ -12,6 +12,7 @@ if (spks.length === 0) {
 }
 const log = logger();
 const packages = spks.map(packageInfo);
+const container = vmContainer();
 const results = [];
 
 function run(label, script, args, env = {}) {
@@ -19,7 +20,7 @@ function run(label, script, args, env = {}) {
   const result = spawnSync(
     process.execPath,
     [fileURLToPath(new URL(script, import.meta.url)), ...args],
-    { stdio: "inherit", env: { ...process.env, ...env } },
+    { stdio: "inherit", env: { ...process.env, E2E_DSM_CONTAINER: container, ...env } },
   );
   results.push([label, result.status === 0]);
 }
@@ -30,6 +31,13 @@ log(
   `listeners: ${guest("netstat -ltnp 2>/dev/null | grep node | awk '{print $4}' | tr '\\n' ' '").trim()}`,
 );
 for (const pkg of packages) {
+  if (pkg.id === "dsm-nginx-demo")
+    run("anonymous demo endpoint", "public.mjs", [
+      pkg.id,
+      "/bridge-health",
+      "demo ready",
+      ...pkg.ports,
+    ]);
   run(`window ${pkg.id}`, "window.mjs", [pkg.id, pkg.app]);
   run(`access ${pkg.id}`, "access.mjs", [pkg.id, pkg.app]);
 }

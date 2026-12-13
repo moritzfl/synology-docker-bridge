@@ -19,26 +19,33 @@ export function credentials() {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
-/** The running vdsm/virtual-dsm container: E2E_DSM_CONTAINER, else the one Docker reports. */
+let selectedGuest;
+/** Keep the same guest throughout a run, including cleanup. */
 export function vmContainer() {
-  if (process.env.E2E_DSM_CONTAINER) return process.env.E2E_DSM_CONTAINER;
-  const names = execFileSync(
-    "docker",
-    ["ps", "--filter", "ancestor=vdsm/virtual-dsm", "--format", "{{.Names}}"],
-    { encoding: "utf8" },
-  )
+  if (selectedGuest) return selectedGuest;
+  const explicit = process.env.E2E_DSM_CONTAINER;
+  if (explicit) {
+    if (!/^[\w][\w.-]*$/.test(explicit)) throw new Error("invalid E2E_DSM_CONTAINER");
+    selectedGuest = execFileSync(
+      "docker",
+      ["container", "inspect", "--format", "{{.Id}}", explicit],
+      { encoding: "utf8" },
+    ).trim();
+    return selectedGuest;
+  }
+  const names = execFileSync("docker", ["ps", "--no-trunc", "--format", "{{.ID}} {{.Image}}"], {
+    encoding: "utf8",
+  })
     .trim()
     .split("\n")
-    .filter(Boolean);
+    .filter((line) => / (?:\S+\/)?vdsm\/virtual-dsm(?:[:@]|$)/.test(line))
+    .map((line) => line.split(" ")[0]);
   if (names.length === 0) {
-    const all = execFileSync("docker", ["ps", "--format", "{{.Names}} {{.Image}}"], {
-      encoding: "utf8",
-    });
-    const match = all.split("\n").find((line) => /virtual-dsm/.test(line));
-    if (match) return match.split(" ")[0];
     throw new Error("no Virtual DSM container running; docker compose -f compose.yaml up -d");
   }
-  return names[0];
+  if (names.length !== 1) throw new Error("multiple Virtual DSM guests; set E2E_DSM_CONTAINER");
+  selectedGuest = names[0];
+  return selectedGuest;
 }
 
 function ssh(remoteCommand, options) {
@@ -99,15 +106,35 @@ export function upload(local, remote) {
   if (want !== got) throw new Error(`upload of ${local} arrived damaged`);
 }
 
-/** Package name, version and DSM app class, read from the SPK's INFO. */
+export function checkPackage(id, app) {
+  if (
+    !/^[a-z0-9][a-z0-9-]*$/.test(id || "") ||
+    !/^SYNO\.SDS\.[A-Za-z][A-Za-z0-9]*\.Instance$/.test(app || "")
+  )
+    throw new Error("invalid package name or DSM app class");
+}
+
+/** Package metadata and optional dedicated listeners, read from the SPK. */
 export function packageInfo(spk) {
   const info = execFileSync("tar", ["-xOf", spk, "INFO"], { encoding: "utf8" });
   const field = (key) => (new RegExp(`^${key}="([^"]*)"`, "m").exec(info) || [])[1];
+  const id = field("package");
+  const app = `SYNO.SDS.${field("dsmappname") || ""}.Instance`;
+  checkPackage(id, app);
+  const resource = JSON.parse(execFileSync("tar", ["-xOf", spk, "conf/resource"]));
+  const server = resource["web-config"]["nginx-static-config"].enable.find(
+    (item) => item.type === "server",
+  );
   return {
-    id: field("package"),
+    id,
     version: field("version"),
     name: field("displayname"),
-    app: `SYNO.SDS.${field("dsmappname")}.Instance`,
+    app,
+    ports: server
+      ? ["http", "https"].map((schema) =>
+          String(server.ports.find((port) => port.schema === schema).port),
+        )
+      : [],
   };
 }
 
@@ -162,12 +189,15 @@ export async function launch(page, app) {
 export const wrapperFrame = (page, id) =>
   page.frames().find((frame) => frame.url().includes(`/3rdparty/${id}/app.html`));
 export const appFrame = (page, id) =>
+  wrapperFrame(page, id)
+    ?.childFrames()
+    .find((frame) => /^https?:/.test(frame.url()));
+export const accessDialog = (page) =>
   page
-    .frames()
-    .find(
-      (frame) =>
-        frame.url().includes(`/3rdparty/${id}/proxy/`) && !frame.url().includes("__bridge_login"),
-    );
+    .locator(".x-window:visible")
+    .filter({ hasText: "Folder access" })
+    .filter({ has: page.locator('button:has-text("Check again")') })
+    .last();
 
 /** "APP SHOWN" once the app is visible, else the wrapper's message. */
 export async function wrapperText(page, id) {

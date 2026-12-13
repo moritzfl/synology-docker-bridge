@@ -1,17 +1,20 @@
 // Installs or upgrades SPKs in the guest the way Package Center does, and waits for the package's
 // containers. Usage: node install.mjs <file.spk>...
 import { guest, logger, packageInfo, upload } from "./lib.mjs";
+import { randomUUID } from "node:crypto";
 
 const log = logger();
 for (const spk of process.argv.slice(2)) {
   const info = packageInfo(spk);
-  const remote = `/volume1/@tmp/e2e-${info.id}.spk`;
+  const remote = `/volume1/@tmp/e2e-${info.id}-${randomUUID()}.spk`;
   log(`${info.id} ${info.version}: uploading`);
-  upload(spk, remote);
-  const result = guest(
-    `synopkg install '${remote}' 2>&1; rc=$?; rm -f '${remote}'; exit "$rc"`,
-    1_800_000,
-  ).trim();
+  let result;
+  try {
+    upload(spk, remote);
+    result = guest(`synopkg install '${remote}' 2>&1`, 1_800_000).trim();
+  } finally {
+    guest(`rm -f '${remote}'`);
+  }
   if (!/"success"\s*:\s*true\b/.test(result))
     throw new Error(`${info.id}: install failed: ${result}`);
   guest(`synopkg start ${info.id} >/dev/null 2>&1; true`, 600_000);
