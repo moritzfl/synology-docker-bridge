@@ -31,6 +31,10 @@ ensure_token() {
 # The app's host port is random rather than derived from the package id: another local process
 # must not be able to predict and occupy the loopback port before the app starts, which is where
 # the bridge sends the identity headers and X-Bridge-Secret.
+available_port() {
+    case " {{reservedPorts}} {{webPortList}} $avoid " in *" $1 "*) return 1 ;; esac
+}
+
 choose_port() {
     file="$1"
     fixed="$2"
@@ -39,7 +43,7 @@ choose_port() {
     avoid="${4:-}"
     if [ -n "$fixed" ]; then
         port="$fixed"
-    elif valid_port "$saved" && [ "$saved" != "$avoid" ]; then
+    elif valid_port "$saved" && available_port "$saved"; then
         port="$saved"
     else
         attempts=0
@@ -48,7 +52,7 @@ choose_port() {
             case "$number" in ''|*[!0-9]*) return 1 ;; esac
             port=$((base + number % 10000))
             hex="$(printf '%04X' "$port")"
-            if [ "$port" != "$avoid" ] && ! awk -v port=":$hex" '$4 == "0A" && $2 ~ port "$" { found=1 } END { exit !found }' \
+            if available_port "$port" && ! awk -v port=":$hex" '$4 == "0A" && $2 ~ port "$" { found=1 } END { exit !found }' \
                 /proc/net/tcp /proc/net/tcp6 2>/dev/null; then break; fi
             attempts=$((attempts + 1))
         done
@@ -65,10 +69,15 @@ configure_ports() {
         previous="$(cat "$INTERNAL_FILE" 2>/dev/null || true)"
         valid_port "$previous" || previous="$(sed -n 's/^APP_INTERNAL_PORT=//p' "$STATE_ENV" 2>/dev/null | head -1)"
     fi
-    internal="$(choose_port "$INTERNAL_FILE" "{{fixedInternalPort}}" 20000 "$previous")"
-    control="$(choose_port "$CONTROL_FILE" "{{fixedControlPort}}" 30000)"
+    dsm_ports="$(dsm_port http) $(dsm_port https)"
+    for dsm in $dsm_ports; do
+        case " {{webPortList}} " in *" $dsm "*) echo "webPorts conflicts with DSM port $dsm" >&2; return 1 ;; esac
+    done
+    internal="$(choose_port "$INTERNAL_FILE" "{{fixedInternalPort}}" 20000 "$previous {{fixedControlPort}} $dsm_ports")"
+    control="$(choose_port "$CONTROL_FILE" "{{fixedControlPort}}" 30000 "$internal $dsm_ports")"
+    case " $dsm_ports " in *" $internal "*|*" $control "*) return 1 ;; esac
     set_env APP_INTERNAL_PORT "$internal"
-    if [ "{{hostNetwork}}" = true ]; then set_env APP_CONTAINER_PORT "$internal"; fi
+    if [ "{{hostNetwork}}" = true ]; then set_env APP_CONTAINER_PORT "$internal"; else set_env APP_CONTAINER_PORT "{{containerPort}}"; fi
     set_env BRIDGE_CONTROL_PORT "$control"
     for conf in "$(dirname "$ENV_FILE")"/../config/*.bridge.conf; do
         [ -f "$conf" ] || continue
@@ -89,9 +98,9 @@ set_env() {
     value="$2"
     if grep -q "^$key=" "$ENV_FILE" 2>/dev/null; then
         tmp="$(mktemp "$ENV_FILE.XXXXXX")"
-        awk -v key="$key" -v value="$value" '
+        NEW_VALUE="$value" awk -v key="$key" '
             BEGIN { FS = "=" }
-            $1 == key { print key "=" value; next }
+            $1 == key { print key "=" ENVIRON["NEW_VALUE"]; next }
             { print }
         ' "$ENV_FILE" >"$tmp" && mv "$tmp" "$ENV_FILE"
     else
@@ -163,7 +172,6 @@ ensure_env() {
     saved_internal="$(get_env APP_INTERNAL_PORT)"
     generated_internal="$(cat "$INTERNAL_FILE" 2>/dev/null || true)"
     valid_port "$generated_internal" || generated_internal="$saved_internal"
-    saved_container_port="$(get_env APP_CONTAINER_PORT)"
 
     # Earlier versions could open a direct bridge port; the app is now on DSM's ports only.
     unset_env APP_PORT
@@ -176,8 +184,11 @@ ensure_env() {
     set_env DSM_HTTP_PORT "$(dsm_port http)"
     set_env DSM_HTTPS_PORT "$(dsm_port https)"
     set_env APP_INTERNAL_PORT "${generated_internal:-{{hostPort}}}"
-    if [ "{{hostNetwork}}" = true ]; then saved_container_port="$generated_internal"; fi
-    set_env APP_CONTAINER_PORT "${saved_container_port:-{{containerPort}}}"
+    if [ "{{hostNetwork}}" = true ]; then
+        set_env APP_CONTAINER_PORT "${generated_internal:-{{hostPort}}}"
+    else
+        set_env APP_CONTAINER_PORT "{{containerPort}}"
+    fi
     set_env BRIDGE_CONTROL_PORT "$(cat "$CONTROL_FILE")"
     # The bridge finds the share's real volume when it starts; these are only the defaults.
     set_env APP_OUTPUT_PARENT "{{outputParent}}"

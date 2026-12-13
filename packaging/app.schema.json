@@ -79,6 +79,7 @@
     "service": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+      "not": { "const": "bridge" },
       "default": "app"
     },
     "containerPort": {
@@ -91,7 +92,8 @@
       "type": "integer",
       "minimum": 1024,
       "maximum": 65535,
-      "description": "Localhost port the bridge proxies to; derived from id."
+      "not": { "enum": [5000, 5001] },
+      "description": "App's localhost port. Random at installation unless fixed; must match containerPort for host networking and differ from controlPort and webPorts."
     },
     "networkMode": {
       "enum": ["bridge", "host"],
@@ -122,10 +124,20 @@
       "required": ["http", "https"],
       "additionalProperties": false,
       "properties": {
-        "http": { "type": "integer", "minimum": 1024, "maximum": 65535 },
-        "https": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+        "http": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535,
+          "not": { "enum": [5000, 5001] }
+        },
+        "https": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535,
+          "not": { "enum": [5000, 5001] }
+        }
       },
-      "description": "For apps that only work at the root of an address: DSM's nginx serves the app on these ports of its own, with DSM's certificate, still behind the bridge's DSM sign-in. The desktop window and Login Portal open it there; the ports appear in DSM's firewall list."
+      "description": "Serve the app and publicPaths exclusively on these two distinct ports through DSM nginx. The window and Login Portal open the app there. Neither port may overlap DSM, internalPort or controlPort."
     },
     "command": {
       "type": "array",
@@ -155,13 +167,13 @@
               "type": "array",
               "minItems": 1,
               "items": { "type": "string", "minLength": 1 },
-              "description": "Command run in the app's container before saving; {file} is the new file's path there. A non-zero exit rejects the file and its output is shown; output of a successful check is shown as notes."
+              "description": "Required check in the running app container before saving; {file} is the candidate path there. Saving requires exit code zero within 60 seconds. Output from a successful check is shown as notes."
             },
             "ready": {
               "type": "array",
               "minItems": 1,
               "items": { "type": "string", "minLength": 1 },
-              "description": "Command run in the app's container after the restart that succeeds only once the app is really up, for apps that answer with a maintenance page while they set up. Default: any answer from the app."
+              "description": "Command run in the app's container after the restart that succeeds only once the app is really up. Default: HTTP 2xx or 3xx from the app path."
             },
             "timeout": {
               "type": "integer",
@@ -221,6 +233,7 @@
     },
     "appEnv": {
       "type": "object",
+      "description": "Extra app environment. Only ${APP_CONTAINER_PORT}, ${APP_INTERNAL_PORT}, ${APP_PUBLIC_URL} and ${APP_OUTPUT_CONTAINER_DIR} are substituted. Other dollar signs are literal.",
       "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
       "additionalProperties": {
         "type": ["string", "number", "boolean"]
@@ -304,11 +317,13 @@
     },
     "sessionSeconds": {
       "type": "integer",
+      "description": "Idle timeout. A session also expires 30 minutes after its last DSM privilege check.",
       "minimum": 60,
       "default": 28800
     },
     "oneTimeSeconds": {
       "type": "integer",
+      "description": "Lifetime of the one-use, browser-bound login or refresh grant.",
       "minimum": 10,
       "default": 60
     },
@@ -319,7 +334,9 @@
     "controlPort": {
       "type": "integer",
       "minimum": 1024,
-      "maximum": 65535
+      "maximum": 65535,
+      "not": { "enum": [5000, 5001] },
+      "description": "Local proxy port used by DSM nginx. Random at installation unless fixed. The control API uses a private Unix socket."
     },
     "ui": {
       "type": "object",

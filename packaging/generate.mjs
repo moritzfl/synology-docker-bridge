@@ -267,9 +267,7 @@ function controlPortFor(id) {
 }
 
 /**
- * Localhost port the app is published on. Derived from the id like the control port, so two
- * packages never claim the same port by default (a shared 18080 made the second app fail to
- * start next to a host-network app on that port).
+ * Fallback for the app's localhost mapping. Installation selects a random port unless fixed.
  */
 function internalPortFor(id) {
   return 18100 + (hashOf(id) % 900);
@@ -361,8 +359,7 @@ const RESERVED_PORTS = [80, 443, 5000, 5001];
 function parseWebPorts(value) {
   if (value === undefined) return null;
   const ports = value && typeof value === "object" ? value : {};
-  const http = Number(ports.http);
-  const https = Number(ports.https);
+  const { http, https } = ports;
   for (const port of [http, https]) {
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || RESERVED_PORTS.includes(port)) {
       throw new Error("webPorts needs http and https ports from 1024 to 65535, not DSM's own");
@@ -434,8 +431,9 @@ function parseConfigFile(value) {
       "configFile must be a path in the data folder or { path, owner, check, ready, timeout, label }",
     );
   }
-  const file = String(config.path || "");
+  const file = config.path;
   if (
+    typeof file !== "string" ||
     !/^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/.test(file) ||
     file.split("/").some((part) => part === "..")
   ) {
@@ -542,6 +540,22 @@ export function buildApp(config, archInfo, skip) {
  */
 export function resolve(raw, configDir) {
   const config = { ...raw };
+  for (const key of [
+    "output",
+    "allUsers",
+    "identityHeaders",
+    "appAuthenticatesRequests",
+    "init",
+    "hostTimezone",
+    "allowHostPaths",
+  ]) {
+    if (config[key] !== undefined && typeof config[key] !== "boolean")
+      throw new Error(`${key} must be a boolean`);
+  }
+  for (const key of ["internalPort", "controlPort", "containerPort"]) {
+    if (config[key] !== undefined && (!Number.isInteger(config[key]) || config[key] < 1))
+      throw new Error(`${key} must be a positive integer`);
+  }
   // Nested package configs may reference other files in their own checkout (e.g. shared icons).
   const directory = fs.realpathSync(configDir);
   let root = directory;
@@ -653,8 +667,12 @@ export function resolve(raw, configDir) {
     throw new Error("container must be a Docker container name");
   }
   config.service = config.service || "app";
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(config.service)) {
-    throw new Error("service must be a Compose service name");
+  if (
+    typeof config.service !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(config.service) ||
+    config.service === "bridge"
+  ) {
+    throw new Error("service must be a Compose service name other than bridge");
   }
   config.internalPort = Number(
     config.internalPort || (networkMode === "host" && config.containerPort) || internalPortFor(id),
@@ -673,6 +691,8 @@ export function resolve(raw, configDir) {
   if (networkMode === "host" && config.internalPort !== config.containerPort) {
     throw new Error("host networking requires internalPort == containerPort");
   }
+  if (config.internalPort < 1024 || RESERVED_PORTS.includes(config.internalPort))
+    throw new Error("internalPort must be at least 1024 and not DSM's own");
   if (config.defaultPort !== undefined && Number(config.defaultPort) !== 0) {
     // The app is reached through DSM's own nginx only; a bridge port of its own would only
     // open another port. Apps that need one for their own clients publish it themselves.
@@ -755,6 +775,8 @@ export function resolve(raw, configDir) {
     }
   }
   config.controlPort = Number(config.controlPort || controlPortFor(id));
+  if (config.controlPort === config.internalPort || RESERVED_PORTS.includes(config.controlPort))
+    throw new Error("controlPort must differ from internalPort and DSM's own ports");
   if (
     !Number.isInteger(config.controlPort) ||
     config.controlPort < 1024 ||
@@ -775,6 +797,26 @@ export function resolve(raw, configDir) {
   config.files = parseFiles(config.files, config.appDir);
   const command = config.command === undefined ? null : stringList(config.command, "command");
   const configFile = parseConfigFile(config.configFile);
+  const overlaps = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  if (
+    showOutput &&
+    (config.outputSubdir === config.outputLink ||
+      config.outputContainerRoot === "/" ||
+      path.posix.resolve(config.outputContainerRoot) !== config.outputContainerRoot ||
+      overlaps(config.outputContainerRoot, "/data"))
+  )
+    throw new Error("output mount or link conflicts with another path");
+  for (const { target } of config.files) {
+    if (configFile && overlaps(target, `/data/${configFile.file}`))
+      throw new Error("files must not shadow the editable configFile");
+    if (
+      target === "/data" ||
+      (config.identityHeaders && overlaps(target, "/data/.bridge-secret")) ||
+      (showOutput && overlaps(target, config.outputContainerRoot)) ||
+      config.files.some((other) => other.target !== target && overlaps(other.target, target))
+    )
+      throw new Error(`files mount conflict at ${target}`);
+  }
   const updates = parseUpdates(config.updates, config.image);
   config.updates = updates;
   const webPorts = parseWebPorts(config.webPorts);
@@ -828,7 +870,14 @@ export function resolve(raw, configDir) {
   ) {
     throw new Error("appPath must be an absolute web path");
   }
-  for (const key of Object.keys(config.appEnv || {})) {
+  if (
+    config.appEnv !== undefined &&
+    (!config.appEnv || typeof config.appEnv !== "object" || Array.isArray(config.appEnv))
+  )
+    throw new Error("appEnv must be an object");
+  for (const [key, value] of Object.entries(config.appEnv || {})) {
+    if (!["string", "boolean", "number"].includes(typeof value))
+      throw new Error(`appEnv ${key} needs a string, number or boolean`);
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
       throw new Error(`appEnv key ${key} is not an environment variable name`);
     }
@@ -845,10 +894,13 @@ export function resolve(raw, configDir) {
     ...(publicPaths.length ? { APP_PUBLIC_URL: "${APP_PUBLIC_URL:-}" } : {}),
     // DSM's time zone (Control Panel > Regional Options) by name; preinst reads it from the NAS.
     ...(config.hostTimezone === false ? {} : { TZ: "${APP_TZ:-Etc/UTC}" }),
-    ...(config.appEnv || {}),
   };
-  for (const [key, value] of Object.entries(appEnv)) {
+  for (const [key, value] of Object.entries(config.appEnv || {})) {
     appEnv[key] = String(value)
+      .replace(
+        /\$(?!\{APP_(?:CONTAINER_PORT|INTERNAL_PORT|PUBLIC_URL|OUTPUT_CONTAINER_DIR)\})/g,
+        "$$$$",
+      )
       .replaceAll("${APP_CONTAINER_PORT}", `\${APP_CONTAINER_PORT:-${config.containerPort}}`)
       .replaceAll("${APP_PUBLIC_URL}", "${APP_PUBLIC_URL:-}")
       .replaceAll("${APP_INTERNAL_PORT}", `\${APP_INTERNAL_PORT:-${config.internalPort}}`)
@@ -891,6 +943,8 @@ export function resolve(raw, configDir) {
     fixedInternalPort:
       raw.internalPort || (networkMode === "host" && raw.containerPort) ? config.internalPort : "",
     fixedControlPort: raw.controlPort ? config.controlPort : "",
+    reservedPorts: RESERVED_PORTS.join(" "),
+    webPortList: webPorts ? `${webPorts.http} ${webPorts.https}` : "",
     hostNetwork: networkMode === "host",
     containerPort: config.containerPort,
     dataDir: config.dataDir,

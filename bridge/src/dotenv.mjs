@@ -19,7 +19,9 @@ export function parse(text) {
       ((value.startsWith('"') && value.endsWith('"')) ||
         (value.startsWith("'") && value.endsWith("'")))
     ) {
-      value = value.slice(1, -1);
+      value = value.startsWith('"')
+        ? value.slice(1, -1).replace(/\\(["\\])|\$\$/g, (_, escaped) => escaped ?? "$")
+        : value.slice(1, -1);
     }
     values[key] = value;
   }
@@ -36,10 +38,11 @@ export function format(values) {
 
 function quote(value) {
   const text = String(value ?? "");
+  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error("control character in environment value");
   if (/^[A-Za-z0-9_./:@%+,-]*$/.test(text)) {
     return text;
   }
-  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replaceAll("$", "$$$$")}"`;
 }
 
 export function read(file, owner) {

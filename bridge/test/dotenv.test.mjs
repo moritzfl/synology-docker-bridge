@@ -5,6 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import * as dotenv from "../src/dotenv.mjs";
 
+test("quoted paths round trip without interpreting escapes or injecting new keys", () => {
+  const values = { FOLDER: `/music/price $HOME "$10" \\new #1\\` };
+  assert.deepEqual(dotenv.parse(dotenv.format(values)), values);
+  assert.throws(() => dotenv.format({ FOLDER: "/music\nOTHER=1" }), /control/);
+});
+
 test("parses comments, quotes and blank lines", () => {
   const values = dotenv.parse(`
 # comment

@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Script, runInNewContext } from "node:vm";
+import * as dotenv from "../../bridge/src/dotenv.mjs";
 import {
   buildApp,
   dsmNameFor,
@@ -61,6 +62,22 @@ test("derives names, ports and folders from the id", () => {
 });
 
 test("rejects configs that would build a broken package", () => {
+  for (const bad of [
+    { output: "false" },
+    { identityHeaders: "true" },
+    { allUsers: 1 },
+    { controlPort: 9000, internalPort: 9000 },
+    { internalPort: 80 },
+    { internalPort: "8888" },
+    { controlPort: 5001 },
+    { webPorts: { http: "8123", https: 8124 } },
+    { service: "bridge" },
+    { appEnv: { OPT: {} } },
+    { outputContainerRoot: "/data" },
+    { configFile: "app/settings", files: { "/data/app": "app.conf" } },
+    { configFile: "app/settings", files: { "/data/app/settings": "app.conf" } },
+  ])
+    assert.throws(() => resolve({ ...minimal, ...bad }, here), undefined, JSON.stringify(bad));
   assert.throws(() => resolve({ ...minimal, id: "My App" }, here), /id must be/);
   assert.throws(() => resolve({ ...minimal, icon: undefined }, here), /icon/);
   assert.throws(() => resolve({ ...minimal, displayName: 'Say "hi"' }, here), /displayName/);
@@ -69,6 +86,43 @@ test("rejects configs that would build a broken package", () => {
     () => resolve({ ...minimal, networkMode: "host", internalPort: 1, containerPort: 2 }, here),
     /internalPort == containerPort/,
   );
+});
+
+test("Compose substitutes bridge placeholders but leaves ordinary app values literal", () => {
+  const { target } = render({
+    ...minimal,
+    containerPort: 8123,
+    appEnv: {
+      NOTE: "$HOME ${LOCAL:-other} $$ ${APP_CONTAINER_PORT}",
+      FLAG: false,
+      COUNT: 3,
+    },
+  });
+  const model = JSON.parse(
+    execFileSync(
+      "docker",
+      [
+        "compose",
+        "-p",
+        "bridge-check",
+        "-f",
+        path.join(target, "compose.yml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { env: { ...process.env, APP_CONTAINER_PORT: "9012" } },
+    ),
+  );
+  const app = model.services.app;
+  // Compose re-escapes dollar signs when serializing the resolved project for reuse.
+  assert.equal(
+    app.environment.NOTE.replaceAll("$$", () => "$"),
+    "$HOME ${LOCAL:-other} $$ 9012",
+  );
+  assert.equal(app.environment.FLAG, "false");
+  assert.equal(app.environment.COUNT, "3");
+  assert.equal(app.ports[0].target, 9012);
 });
 
 test("bare image names select only latest, including registries with a port", () => {
@@ -540,14 +594,23 @@ test("host-network apps, nginx and CGI use the same ports before and after insta
   assert.equal(fs.statSync(env).mode & 0o777, 0o600);
 });
 
-test("an upgrade replaces the private Docker mapping without restoring the old value", () => {
+test("an upgrade replaces the private Docker mapping without restoring the old value", (t) => {
   const { target, read } = render({ ...minimal, containerPort: 8000 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upgrade-port-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(target, "docker"));
   fs.writeFileSync(path.join(target, "docker", ".env"), "");
   fs.writeFileSync(path.join(dir, "internal-port"), "26820\n");
   fs.writeFileSync(path.join(dir, "bridge-port"), "39581\n");
-  fs.writeFileSync(path.join(dir, "app.env"), "APP_INTERNAL_PORT=26820\nAPP_CONTAINER_PORT=8000\n");
+  const output = '/volume1/my-app-output/price "$10" \\new #1';
+  fs.writeFileSync(
+    path.join(dir, "app.env"),
+    dotenv.format({
+      APP_INTERNAL_PORT: 26820,
+      APP_CONTAINER_PORT: 80,
+      APP_OUTPUT_DIR: output,
+    }),
+  );
   execFileSync(
     "sh",
     [
@@ -565,6 +628,36 @@ test("an upgrade replaces the private Docker mapping without restoring the old v
   assert.ok(read("docker/.env").includes("BRIDGE_CONTROL_PORT=39581\n"));
   assert.ok(read("docker/.env").includes("APP_CONTAINER_PORT=8000\n"));
   assert.equal(fs.readFileSync(path.join(dir, "app.env"), "utf8"), read("docker/.env"));
+  // Switch to host networking with a fixed port, then back to a private Docker mapping.
+  for (const [networkMode, containerPort] of [
+    ["host", 9181],
+    ["bridge", 8081],
+  ]) {
+    const pkg = render({
+      ...minimal,
+      networkMode,
+      containerPort,
+      webPorts: { http: 39581, https: 39582 },
+    });
+    fs.mkdirSync(path.join(pkg.target, "docker"));
+    fs.writeFileSync(path.join(pkg.target, "docker/.env"), "");
+    const env = { ...process.env, SYNOPKG_PKGVAR: dir, SYNOPKG_PKGDEST: pkg.target };
+    execFileSync(
+      "sh",
+      ["-ec", '. "$1"; configure_ports', "sh", path.join(pkg.target, "scripts/bridge-env")],
+      { env },
+    );
+    execFileSync("sh", [path.join(pkg.target, "scripts/postupgrade")], { env });
+    const persisted = fs.readFileSync(path.join(dir, "app.env"), "utf8");
+    assert.equal(persisted, pkg.read("docker/.env"));
+    assert.equal(dotenv.parse(persisted).APP_OUTPUT_DIR, output);
+    assert.ok(persisted.includes(`APP_CONTAINER_PORT=${containerPort}\n`));
+    const internal = fs.readFileSync(path.join(dir, "internal-port"), "utf8").trim();
+    const proxy = fs.readFileSync(path.join(dir, "bridge-port"), "utf8").trim();
+    assert.equal(internal === String(containerPort), networkMode === "host");
+    assert.ok(!["39581", "39582", internal].includes(proxy));
+    assert.ok(pkg.read("config/server.bridge.conf").includes(`127.0.0.1:${proxy}/`));
+  }
 });
 
 test("DSM's own ports are read from its nginx config for the way back from the app's ports", () => {
