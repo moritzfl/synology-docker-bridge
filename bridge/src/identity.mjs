@@ -112,8 +112,9 @@ async function writeSecret(file, secret, user) {
     }
     let wrote = false;
     try {
-      await handle.writeFile(`${secret}\n`);
+      // Remove inherited share permissions before writing any secret bytes.
       await handle.chmod(0o400);
+      await handle.writeFile(`${secret}\n`);
       if (user) {
         await handle.chown(user.uid, user.gid);
       }

@@ -48,19 +48,25 @@ function request(address, route, headers = {}, body) {
   });
 }
 
-async function fixture(t, { own = false, output = false } = {}) {
+async function fixture(t, { own = false, output = false, starting = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "br-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hostRoot = path.join(dir, "share");
   fs.mkdirSync(hostRoot);
   fs.writeFileSync(path.join(dir, "token"), "test-control", { mode: 0o600 });
   const dockerSocket = path.join(dir, "engine.sock");
-  const engine = { fail: false, starts: 0, stops: 0 };
+  const engine = { fail: false, starts: 0, stops: 0, inspections: 0 };
   await listen(
     t,
     http.createServer((req, res) => {
-      if (req.url.endsWith("/json"))
+      if (req.url.endsWith("/json")) {
+        engine.inspections++;
+        if (starting && engine.inspections === 1) {
+          res.writeHead(404);
+          return res.end();
+        }
         return res.end(JSON.stringify({ Id: "test", State: { Status: "running" } }));
+      }
       if (req.url.endsWith("/start")) {
         engine.starts++;
         if (engine.fail) {
@@ -211,6 +217,22 @@ test(
     assert.match(status, /^CapEff:\s+0+$/m);
   },
 );
+
+test("first logins share one identity secret when the app appears after the bridge", async (t) => {
+  const { control, engine, dir } = await fixture(t, { starting: true });
+  const secret = path.join(dir, ".bridge-secret");
+  assert.equal(fs.existsSync(secret), false);
+  const grants = await Promise.all(
+    ["anna", "bob"].map((user) => control("/session", { user, origin })),
+  );
+  assert.deepEqual(
+    grants.map((grant) => grant.status),
+    [200, 200],
+  );
+  assert.notEqual(grants[0].text, grants[1].text);
+  assert.equal(engine.inspections, 2);
+  assert.equal(fs.statSync(secret).mode & 0o777, 0o400);
+});
 
 for (const own of [false, true])
   test(

@@ -75,6 +75,7 @@ const output = config.output
 let identitySecret = "";
 // False while a named app user has not been resolved yet, so a later request can retry.
 let identitySecretReady = false;
+let preparingSecret;
 let controlServer = null;
 let worker;
 const acknowledgements = new Map();
@@ -399,7 +400,13 @@ async function handleControl(request, response) {
   if (request.method === "POST" && url.pathname === "/session") {
     const body = await readJson(request);
     if (!body.user || !body.origin) throw new HttpError(400, "identity required");
-    if (!identitySecretReady) await prepareSecret();
+    if (!identitySecretReady) {
+      // Concurrent first logins must all send the same secret to the worker.
+      preparingSecret ??= prepareSecret().finally(() => {
+        preparingSecret = null;
+      });
+      await preparingSecret;
+    }
     if (!identitySecretReady) throw new HttpError(503, "identity-not-ready");
     const token = crypto.randomBytes(32).toString("hex");
     await notifyProxy({

@@ -27,8 +27,9 @@ export function writePrivateFile(file, content, { mode = 0o600, owner } = {}) {
   let descriptor;
   try {
     descriptor = fs.openSync(temporary, "wx", mode);
-    fs.writeFileSync(descriptor, content);
+    // DSM shares may grant inherited access despite the creation mode.
     fs.fchmodSync(descriptor, mode);
+    fs.writeFileSync(descriptor, content);
     if (owner) fs.fchownSync(descriptor, owner.uid, owner.gid);
     fs.fsyncSync(descriptor);
   } catch (error) {
