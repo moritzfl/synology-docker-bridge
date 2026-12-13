@@ -5,7 +5,7 @@ services:
     environment:
       DISK_SIZE: "16G"
       URL: "https://global.synologydownload.com/download/DSM/release/7.2.2/72806/DSM_VirtualDSM_72806.pat"
-      RAM_SIZE: "2G"
+      RAM_SIZE: "${DSM_RAM_SIZE:-2G}"
       CPU_CORES: "2"
       KVM: "N"
       NETWORK: "user"

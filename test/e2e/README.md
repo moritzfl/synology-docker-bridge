@@ -16,6 +16,11 @@ npx playwright install chromium webkit
 node setup.mjs              # creates the DSM administrator and .auth/
 ```
 
+The nginx demo fits in the default 2 GB guest. For large packages, start the guest with
+`DSM_RAM_SIZE=6G docker compose up -d`. Container Manager can use several times the size
+of the compressed SPK while loading the embedded images. Keep the same setting when
+recreating the guest.
+
 Then, in the guest's DSM: install and start **Container Manager** from Package Center, and turn
 on SSH in **Control Panel → Terminal & SNMP** (the scripts run guest commands over SSH through
 `docker exec … nc`, never through a published port).
