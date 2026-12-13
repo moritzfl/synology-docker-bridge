@@ -13,6 +13,9 @@ import {
 } from "../src/updates.mjs";
 
 test("reads registry, repository and tag from an image reference", () => {
+  for (const alias of ["docker.io", "index.docker.io", "registry-1.docker.io"]) {
+    assert.deepEqual(parseImage(`${alias}/nginx:1.27`), parseImage("nginx:1.27"));
+  }
   assert.deepEqual(parseImage("fiduswriter/fiduswriter:4.1.22"), {
     registry: "registry-1.docker.io",
     repository: "fiduswriter/fiduswriter",
@@ -82,7 +85,7 @@ function registry() {
     if (href.includes("last=")) return json({ tags: ["4.1.23"] });
     return json(
       { tags: ["4.1.22", "latest"] },
-      { headers: { link: '</v2/org/app/tags/list?n=1000&last=latest>; rel="next"' } },
+      { headers: { link: '<?n=1000&last=latest>; rel="next"' } },
     );
   };
   return { calls, fetchImpl };
@@ -98,6 +101,7 @@ test("lists every page of tags with an anonymous pull token", async () => {
   const auth = new URL(calls.find((call) => call.startsWith("https://reg.example/token")));
   assert.equal(auth.searchParams.get("service"), "reg.example");
   assert.equal(auth.searchParams.get("scope"), "repository:org/app:pull");
+  assert.equal(calls.at(-1), "https://reg.example/v2/org/app/tags/list?n=1000&last=latest");
 });
 
 test("refuses an internal token endpoint from a public registry", async () => {

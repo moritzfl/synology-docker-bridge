@@ -15,12 +15,15 @@ export function parseImage(reference) {
   const slash = value.indexOf("/");
   const first = slash > 0 ? value.slice(0, slash) : "";
   const hasRegistry = /[.:]/.test(first) || first === "localhost";
-  const registry = hasRegistry ? first : "registry-1.docker.io";
+  const registry =
+    !hasRegistry || ["docker.io", "index.docker.io"].includes(first)
+      ? "registry-1.docker.io"
+      : first;
   let path = hasRegistry ? value.slice(slash + 1) : value;
   const colon = path.lastIndexOf(":");
   const tag = colon > path.lastIndexOf("/") ? path.slice(colon + 1) : "";
   if (colon > path.lastIndexOf("/")) path = path.slice(0, colon);
-  if (!hasRegistry && !path.includes("/")) path = `library/${path}`;
+  if (registry === "registry-1.docker.io" && !path.includes("/")) path = `library/${path}`;
   return { registry, repository: path, tag };
 }
 
@@ -62,8 +65,8 @@ export function parseChallenge(header) {
   return /^bearer\s/i.test(String(header || "")) ? fields : null;
 }
 
-function registryPage(value, origin) {
-  const url = new URL(value, origin);
+function registryPage(value, origin, current) {
+  const url = new URL(value, current);
   if (url.protocol !== "https:" || url.origin !== origin) {
     throw new Error("registry returned a tag page outside its origin");
   }
@@ -105,7 +108,7 @@ export async function listTags(image, fetchImpl = fetch) {
     const body = await response.json();
     tags.push(...(Array.isArray(body.tags) ? body.tags.map(String) : []));
     const next = /<([^>]+)>;\s*rel="next"/.exec(response.headers.get("link") || "");
-    url = next ? registryPage(next[1], origin).href : "";
+    url = next ? registryPage(next[1], origin, url).href : "";
   }
   return tags;
 }

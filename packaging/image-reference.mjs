@@ -24,7 +24,7 @@ export function canonicalImageTag(value) {
   if (slash < 0) return `docker.io/library/${value}`;
   const first = value.slice(0, slash);
   const rest = value.slice(slash + 1);
-  if (first === "docker.io" || first === "index.docker.io") {
+  if (["docker.io", "index.docker.io", "registry-1.docker.io"].includes(first)) {
     return rest.includes("/") ? `docker.io/${rest}` : `docker.io/library/${rest}`;
   }
   if (first === "localhost" || /[.:]/.test(first) || first !== first.toLowerCase()) {
