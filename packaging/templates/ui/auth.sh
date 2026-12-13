@@ -61,7 +61,8 @@ bridge_curl() {
   _token="$1"
   shift
   printf 'header = "Authorization: Bearer %s"\n' "$_token" | \
-    "$(command -v curl 2>/dev/null || echo /usr/bin/curl)" --config - "$@"
+    "$(command -v curl 2>/dev/null || echo /usr/bin/curl)" -q --config - --noproxy '*' \
+      --unix-socket "${SYNOPKG_PKGVAR:-/var/packages/{{id}}/var}/control.sock" "$@"
 }
 
 # DSM hides the desktop icon from users without the app privilege, but these CGIs are reachable
@@ -146,7 +147,7 @@ revoke_sessions() {
   bridge_curl "$token" -s --max-time 5 -X POST \
     -H 'Content-Type: application/json' \
     --data-binary "{\"user\":\"$(json_string "$user")\"}" \
-    "http://127.0.0.1:$(cat "$var/bridge-port" 2>/dev/null)/revoke" >/dev/null 2>&1 || true
+    "http://localhost/revoke" >/dev/null 2>&1 || true
 }
 
 require_access() {

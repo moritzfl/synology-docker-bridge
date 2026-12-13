@@ -8,7 +8,7 @@ export function scopeCookie(setCookie, prefix) {
   if (!prefix) {
     return setCookie;
   }
-  return String(setCookie).replace(/(;\s*path\s*=\s*)([^;]*)/i, (match, attribute, value) => {
+  return String(setCookie).replace(/(;\s*path\s*=\s*)([^;]*)/gi, (match, attribute, value) => {
     const path = value.trim();
     if (!path.startsWith("/") || path === prefix || path.startsWith(`${prefix}/`)) {
       return match;

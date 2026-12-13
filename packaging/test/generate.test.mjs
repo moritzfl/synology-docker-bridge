@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Script, runInNewContext } from "node:vm";
+import { SESSION_COOKIE_BASE } from "../../bridge/src/cookies.mjs";
 import * as dotenv from "../../bridge/src/dotenv.mjs";
 import {
   buildApp,
@@ -123,6 +126,112 @@ test("Compose substitutes bridge placeholders but leaves ordinary app values lit
   assert.equal(app.environment.FLAG, "false");
   assert.equal(app.environment.COUNT, "3");
   assert.equal(app.ports[0].target, 9012);
+});
+
+test("the session CGI exchanges the private socket grant for a scoped proof and selector", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cgi-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const origin = "https://nas:5001";
+  const grant = "a".repeat(16) + "b".repeat(48);
+  fs.writeFileSync(path.join(dir, "token"), "test-control", { mode: 0o600 });
+  const calls = [];
+  const manager = http.createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    calls.push([req.method, req.url, req.headers.authorization, JSON.parse(data)]);
+    res.end(grant);
+  });
+  await new Promise((resolve, reject) =>
+    manager.once("error", reject).listen(path.join(dir, "control.sock"), resolve),
+  );
+  t.after(() => manager.close());
+  for (const own of [false, true]) {
+    const { target, read } = render({
+      ...minimal,
+      allUsers: true,
+      ...(own && { webPorts: { http: 4386, https: 4387 } }),
+    });
+    t.after(() => fs.rmSync(target, { recursive: true, force: true }));
+    fs.writeFileSync(
+      path.join(target, "ui/auth.sh"),
+      read("ui/auth.sh").replace("/usr/syno/synoman/webman/modules/authenticate.cgi", "echo anna") +
+        "\nid() { echo 100; }\nfull_name() { echo Anna; }\n",
+    );
+    const run = async (method, from = origin) =>
+      (
+        await promisify(execFile)("sh", [path.join(target, "ui/session.cgi")], {
+          env: {
+            PATH: process.env.PATH,
+            SYNOPKG_PKGVAR: dir,
+            HTTP_HOST: "nas:5001",
+            HTTP_X_SYNO_TOKEN: "test",
+            HTTP_ORIGIN: from,
+            REQUEST_METHOD: method,
+          },
+        })
+      ).stdout;
+    assert.match(await run("GET"), /"error":"method"/);
+    assert.match(await run("POST", "https://nas:1234"), /"error":"origin"/);
+    const [head, body] = (await run("POST")).split("\r\n\r\n");
+    const name = own ? `${SESSION_COOKIE_BASE}_my-app` : SESSION_COOKIE_BASE;
+    const scope = own ? "/" : "/webman/3rdparty/my-app/proxy/";
+    assert.ok(
+      head.includes(
+        `Set-Cookie: ${name}_grant_${grant.slice(0, 16)}=${grant.slice(16)}; Path=${scope}; HttpOnly; SameSite=Strict; Max-Age=60; Secure`,
+      ),
+    );
+    assert.deepEqual(JSON.parse(body), { selector: grant.slice(0, 16) });
+    assert.deepEqual(calls.splice(0), [
+      [
+        "POST",
+        "/session",
+        "Bearer test-control",
+        { user: "anna", groups: [], name: "Anna", origin },
+      ],
+    ]);
+  }
+});
+
+test("the embedded wrapper requests a fresh DSM token from its own parent on every load", async () => {
+  const { read } = render(minimal);
+  const [script] = scriptsOf("app.html", read("ui/app.html"));
+  const location = new URL("https://nas:5001/webman/3rdparty/my-app/app.html?windowId=demo");
+  const requests = [];
+  const tokens = [];
+  for (const token of ["first", "second"]) {
+    let message;
+    const parent = {
+      postMessage: (data, target) => requests.push([data.type, data.windowId, target]),
+    };
+    const window = {
+      location,
+      parent,
+      addEventListener: (type, fn) => {
+        if (type === "message") message = fn;
+      },
+    };
+    runInNewContext(script, {
+      window,
+      location,
+      URLSearchParams,
+      navigator: { language: "en" },
+      setInterval() {},
+      document: {
+        documentElement: {},
+        getElementById: () => ({ style: {}, addEventListener() {} }),
+      },
+      fetch: (_, options) => {
+        tokens.push(options.headers["X-SYNO-TOKEN"]);
+        return new Promise(() => {});
+      },
+    });
+    const data = { type: "bridge:token", token };
+    message({ origin: location.origin, source: {}, data });
+    message({ origin: "https://other", source: parent, data });
+    message({ origin: location.origin, source: parent, data });
+  }
+  assert.deepEqual(requests, Array(2).fill(["bridge:token-request", "demo", location.origin]));
+  assert.deepEqual(tokens, ["first", "second"]);
 });
 
 test("bare image names select only latest, including registries with a port", () => {
@@ -311,7 +420,8 @@ test("apps that need the root of an address get ports of their own on DSM's ngin
   const { read } = render({ ...minimal, webPorts: { http: 4386, https: 4387 } });
   const resource = JSON.parse(read("conf/resource"));
   const configs = resource["web-config"]["nginx-static-config"].enable;
-  assert.deepEqual(configs[1], {
+  assert.equal(configs.length, 1);
+  assert.deepEqual(configs[0], {
     type: "server",
     relpath: "config/server.bridge.conf",
     ports: [
@@ -324,8 +434,8 @@ test("apps that need the root of an address get ports of their own on DSM's ngin
   assert.match(server, /listen 4386;/);
   assert.match(server, /listen \[::]:4387 ssl;/);
   assert.doesNotMatch(server, /ssl_certificate/, "DSM's default certificate applies");
-  assert.match(server, /proxy_pass http:\/\/127\.0\.0\.1:\d+\/__proxy\/;/);
-  assert.doesNotMatch(server, /X-Forwarded-Prefix/, "the app is at the root");
+  assert.match(server, /proxy_pass http:\/\/127\.0\.0\.1:\d+\/__app\/;/);
+  assert.match(server, /X-Forwarded-Prefix "";/, "clear any client-supplied prefix");
   assert.match(
     read("config/ports.sc"),
     /\[my-app_https]\ntitle="My App \(HTTPS\)"\ndst\.ports="4387\/tcp"/,
@@ -531,7 +641,7 @@ test("on ports of its own, public paths are served at the root, keeping only lis
     publicCookies: ["csrftoken"],
   };
   const { read, target } = render(raw);
-  assert.doesNotMatch(read("config/dsm.bridge.conf"), /public/, "no prefix on DSM's ports");
+  assert.throws(() => read("config/dsm.bridge.conf"), { code: "ENOENT" });
   const compose = read("compose.yml");
   assert.match(compose, /BRIDGE_PUBLIC_PATHS: "\/share\/,\/ws\/document\/"/);
   assert.match(compose, /BRIDGE_PUBLIC_COOKIES: "csrftoken"/);
@@ -551,12 +661,7 @@ test("on ports of its own, public paths are served at the root, keeping only lis
   for (const bad of ["csrftoken", ["a b"], ["x;y"]]) {
     assert.throws(() => resolve({ ...minimal, publicCookies: bad }, here), /publicCookies/);
   }
-  for (const name of [
-    "id",
-    "_SSID",
-    "[REDACTED:known:f5c3aebe2e91]",
-    "[REDACTED:known:f5c3aebe2e91]_other-app",
-  ]) {
+  for (const name of ["id", "_SSID", SESSION_COOKIE_BASE, `${SESSION_COOKIE_BASE}_other-app`]) {
     assert.throws(
       () => resolve({ ...minimal, publicCookies: [name] }, here),
       /publicCookies/,
@@ -565,7 +670,7 @@ test("on ports of its own, public paths are served at the root, keeping only lis
   }
 });
 
-test("host-network apps, nginx and CGI use the same ports before and after installation", () => {
+test("host-network apps and nginx use the configured ports after installation", () => {
   const { target, read } = render({ ...minimal, networkMode: "host" });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "internal-port-"));
   fs.mkdirSync(path.join(target, "docker"));
@@ -811,13 +916,9 @@ test("the window opens the app in a tab, and a tab without a token goes through 
     /BASE \+ "app\.html\?lang=" \+ encodeURIComponent\(LANG\)\s*\+ "#SynoToken="/,
   );
   const wrapper = read("ui/app.html");
-  assert.match(
-    bridge,
-    /var wrapperUrl = BASE \+ "app\.html\?lang=" \+ encodeURIComponent\(LANG\)\s*\+ "&windowId=" \+ encodeURIComponent\(windowId\)\s*\+ "#SynoToken="/,
-    "the window, too, hands the token over in the fragment",
-  );
+  assert.match(bridge, /event.source !== frame.contentWindow/);
   assert.doesNotMatch(bridge, /"app\.html\?SynoToken="/);
-  assert.match(wrapper, /params\.get\("SynoToken"\) \|\| hashToken\(\)/);
+  assert.match(wrapper, /params\.delete\("SynoToken"\)/);
   assert.match(wrapper, /var APP_ID = "SYNO\.SDS\.MyApp\.Instance";/);
   assert.match(wrapper, /var TOKEN_KEY = "my-app:SynoToken";/);
   assert.match(wrapper, /"\/\?launchApp=" \+ encodeURIComponent\(APP_ID\)/);

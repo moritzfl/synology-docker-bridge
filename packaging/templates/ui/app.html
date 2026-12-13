@@ -58,8 +58,13 @@
       // On its own as a browser tab (the window's "Open in new tab") instead of inside the window.
       var TAB = window.parent === window;
       var TOKEN_KEY = "{{id}}:SynoToken";
-      // Query only for an old bookmark; the window and the tab use the fragment.
-      var fresh = params.get("SynoToken") || hashToken();
+      // Only a standalone tab accepts the fragment or an old bookmark. An embedded
+      // wrapper always gets its token from the DSM window, including on reload.
+      var fresh = TAB ? hashToken() || params.get("SynoToken") : "";
+      if (params.has("SynoToken")) {
+        params.delete("SynoToken");
+        history.replaceState(null, "", location.pathname + (params.size ? "?" + params : ""));
+      }
       var token = fresh || (TAB ? storedToken() : "");
       if (TAB && fresh) {
         try {
@@ -86,7 +91,7 @@
       var STRINGS = TEXTS[LANG] || TEXTS.enu;
       document.documentElement.lang = LANG === "ger" ? "de" : "en";
       var generation = 0;
-      var lastLogin = 0;
+      var lastReauth = 0;
       // Apps with ports of their own are at the root of another address on this host, on the
       // port that matches how DSM was opened; the others are under this page's proxy path.
       var OWN_PORTS = JSON.parse("{{webPortsJson}}");
@@ -96,7 +101,7 @@
         : location.origin;
       var APP_BASE = OWN_PORTS ? APP_ORIGIN + "/" : "proxy/";
 
-      // The window and the tab hand over DSM's session token in the fragment: no server and no
+      // The window hands a new tab DSM's session token in the fragment: no server and no
       // Referer header sees it. Take it out of the address bar.
       function hashToken() {
         var fresh = new URLSearchParams(location.hash.slice(1)).get("SynoToken") || "";
@@ -130,6 +135,10 @@
       }
 
       function fail(error) {
+        if (error.code === "auth" || error.code === "denied" || error.code === "token") {
+          els.frame.src = "about:blank";
+          exchange("logout", "").catch(function () {});
+        }
         if (TAB && (error.code === "auth" || error.code === "token") && relaunch()) return;
         // Over HTTPS the usual cause is a certificate the browser does not trust for this address
         // yet: accepting it on DSM's port does not cover the app's port.
@@ -161,6 +170,8 @@
         auth: "error.auth",
         denied: "error.denied",
         admin: "error.admin",
+        busy: "configBusy",
+        "recovery-required": "recoveryRequired",
         token: "error.token",
         origin: "error.origin",
         bridge: "error.bridge",
@@ -172,7 +183,7 @@
         options = options || {};
         var headers = { "X-SYNO-TOKEN": token };
         if (options.body) headers["Content-Type"] = "application/json";
-          // The token travels in the header, not in the URL, so it stays out of access logs.
+        // The token travels in the header, not in the URL, so it stays out of access logs.
         return fetch(path, {
           method: options.method || "GET",
           headers: headers,
@@ -300,15 +311,27 @@
         });
       }
 
+      function exchange(action, selector) {
+        return fetch(APP_BASE + "__bridge_" + action, {
+          method: "POST",
+          credentials: "include",
+          cache: "no-store",
+          redirect: "error",
+          keepalive: action === "logout",
+          body: selector,
+        });
+      }
+
       function login(mine) {
-        lastLogin = Date.now();
         return reachable().then(function () {
-          return api("session.cgi");
+          return api("session.cgi", { method: "POST" });
         }).then(function (session) {
           if (mine !== generation) return;
-          // The app lets the address this page is on frame it, whichever DSM port that is.
-          els.frame.src = APP_BASE + "__bridge_login?token=" + encodeURIComponent(session.token)
-            + "&origin=" + encodeURIComponent(location.origin);
+          return exchange("login", session.selector);
+        }).then(function (response) {
+          if (mine !== generation) return;
+          if (!response.ok) throw new Error("login failed");
+          els.frame.src = APP_BASE + "{{appPath}}".slice(1);
           els.frame.style.display = "block";
           els.state.style.display = "none";
           // The DSM window's title still names the state it last saw, such as "starting".
@@ -324,18 +347,14 @@
       // soon as an administrator takes the privilege away.
       setInterval(function () {
         if (els.frame.style.display !== "block") return;
-        api("session.cgi").then(function (session) {
-          // The answer is not needed, so the app's own address works without CORS; its cookie
-          // goes along because the two addresses are on the same site.
-          return fetch(APP_BASE + "__bridge_refresh?token=" + encodeURIComponent(session.token), {
-            cache: "no-store",
-            credentials: OWN_PORTS ? "include" : "same-origin",
-            mode: OWN_PORTS ? "no-cors" : "cors",
-          });
+        var mine = generation;
+        api("session.cgi", { method: "POST" }).then(function (session) {
+          if (mine === generation) return exchange("refresh", session.selector);
+        }).then(function (response) {
+          if (mine === generation && response && !response.ok) open("open");
         }).catch(function (error) {
-          if (error.code === "denied" || error.code === "auth") {
+          if (mine === generation && ["denied", "auth", "token"].includes(error.code)) {
             generation++;
-            els.frame.src = "about:blank";
             fail(error);
           }
         });
@@ -381,16 +400,25 @@
 
       // Messages from the embedded app and from the DSM window toolbar.
       window.addEventListener("message", function (event) {
-        if ((event.origin !== location.origin && event.origin !== APP_ORIGIN) || !event.data) return;
+        if (!event.data) return;
         var type = event.data.type;
+        if (type === "bridge:reauth" || type === "bridge:unavailable") {
+          if (event.source !== els.frame.contentWindow || event.origin !== APP_ORIGIN) return;
+        } else if (TAB || event.source !== window.parent || event.origin !== location.origin) return;
+        if (type === "bridge:token" && !token) {
+          token = event.data.token;
+          open("open");
+          return;
+        }
         if (type === "bridge:reauth") {
           // The bridge session ended (idle timeout or a bridge restart). The user is still signed
           // in to DSM, so mint a new session instead of showing a sign-in page. A loop guard keeps
           // a broken session from reloading forever.
-          if (Date.now() - lastLogin < 15000) {
+          if (Date.now() - lastReauth < 15000) {
             show({ title: t("couldNotOpen"), message: t("error.auth"), retry: true });
             return;
           }
+          lastReauth = Date.now();
           var mine = ++generation;
           login(mine).catch(fail);
         } else if (type === "bridge:busy") {
@@ -408,7 +436,11 @@
         }
       });
 
-      open("open");
+      if (!TAB && !token) {
+        window.parent.postMessage({ type: "bridge:token-request", windowId: params.get("windowId") }, location.origin);
+      } else {
+        open("open");
+      }
     })();
   </script>
 </body>

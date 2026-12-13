@@ -83,6 +83,7 @@ export function loadConfig(env = process.env) {
       .filter(Boolean),
     // The app is at the root of an address of its own (webPorts) rather than under DSM's.
     ownOrigin: env.BRIDGE_OWN_ORIGIN === "true",
+    prefix: env.BRIDGE_PROXY_PREFIX || "",
     sessionCookie: env.BRIDGE_SESSION_COOKIE || "dsm_bridge_session",
     sessionCookieBase: env.BRIDGE_SESSION_COOKIE_BASE || "dsm_bridge_session",
     appId: env.BRIDGE_APP_ID || "",

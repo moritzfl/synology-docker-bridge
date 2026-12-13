@@ -24,10 +24,7 @@
     },
     "nginx-static-config": {
       "enable": [
-        {
-          "type": "dsm",
-          "relpath": "config/dsm.bridge.conf"
-        }{{webPortsResource}}
+        {{nginxResource}}
       ]
     }
   }{{portConfigResource}}

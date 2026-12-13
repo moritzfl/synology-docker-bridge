@@ -1,34 +1,25 @@
+import { fork } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
-import httpProxy from "http-proxy";
-import { createAuthenticator } from "./auth.mjs";
 import { ConfigError, createConfigFile } from "./config-file.mjs";
 import { createUpdates } from "./updates.mjs";
 import { loadConfig } from "./config.mjs";
-import { dropDsmCookies, publicCookieHeader, scopeCookies, withoutDsmCookies } from "./cookies.mjs";
 import { probe, resolveUser } from "./access.mjs";
-import { publicTarget } from "./public.mjs";
 import { requestUrl } from "./request-url.mjs";
-import { dsmAddress } from "./address.mjs";
-import { applyIdentity, dsmEmail, ensureSecret } from "./identity.mjs";
+import { log, sendJson } from "./http.mjs";
+import { dsmEmail, ensureSecret } from "./identity.mjs";
 import * as dotenv from "./dotenv.mjs";
 import { createDocker } from "./docker.mjs";
-import { applyFraming, frameAncestors, framingOrigin } from "./framing.mjs";
 import { pruneSuperseded } from "./images.mjs";
 import { writePrivateFile } from "./private-file.mjs";
-import { crossSite, sameOrigin, unsafeMethod } from "./origin.mjs";
 import { ensureFolder, hostPath, isInside, normalizeDirectory, realFolder } from "./validate.mjs";
 
 const config = loadConfig();
 const docker = createDocker({ socketPath: config.dockerSocket });
 const inspectContainer = (name) => docker.inspect(name);
-const auth = createAuthenticator(config);
-// A WebSocket that no HTTP request follows still has to end when its session does.
-setInterval(() => auth.sweep(), 60_000).unref();
-
 if (!config.token) {
   console.error("bridge token missing; set BRIDGE_TOKEN or BRIDGE_TOKEN_FILE");
   process.exit(1);
@@ -68,6 +59,59 @@ let identitySecret = "";
 // False while a named app user has not been resolved yet, so a later request can retry.
 let identitySecretReady = false;
 let controlServer = null;
+let worker;
+const acknowledgements = new Map();
+
+// Only the manager initiates IPC. Worker replies can acknowledge a pending message,
+// never select a file, container or privileged operation.
+function notifyProxy(message, id = crypto.randomUUID()) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => {
+        acknowledgements.delete(id);
+        reject(new Error("proxy did not acknowledge message"));
+      },
+      id === "ready" ? 30_000 : 5000,
+    );
+    acknowledgements.set(id, () => {
+      clearTimeout(timer);
+      acknowledgements.delete(id);
+      resolve();
+    });
+    worker.send({ ...message, id });
+  });
+}
+
+async function startWorker() {
+  worker = fork(new URL("./proxy.mjs", import.meta.url), {
+    env: {},
+    execArgv: [],
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  });
+  worker.on("message", (id) => acknowledgements.get(id)?.());
+  worker.on("exit", () => process.exit(worker.killed ? 0 : 1));
+  const keys = [
+    "controlPort",
+    "internalPort",
+    "prefix",
+    "appTitle",
+    "appId",
+    "authMode",
+    "allowedOrigins",
+    "oneTimeSeconds",
+    "sessionSeconds",
+    "verifySeconds",
+    "identityHeaders",
+    "publicPaths",
+    "publicCookies",
+    "ownOrigin",
+    "sessionCookie",
+    "sessionCookieBase",
+    "dsmHttpPort",
+    "dsmHttpsPort",
+  ];
+  await notifyProxy(Object.fromEntries(keys.map((key) => [key, config[key]])), "ready");
+}
 
 const configFile =
   config.configFile && config.dataDir
@@ -79,11 +123,12 @@ const configFile =
         ready: config.configReady,
         docker,
         container: config.container,
-        reachable: appReachable,
+        reachable: () => appReachable(true),
         log,
         settleMs: config.configSettleSeconds * 1000,
         timeoutMs: config.configTimeoutSeconds * 1000,
-        stateFile: config.configStateFile,
+        stateFile:
+          config.configStateFile || path.join(path.dirname(config.tokenFile), "config-job.json"),
       })
     : null;
 
@@ -98,167 +143,11 @@ const updates =
       })
     : null;
 
-const proxy = httpProxy.createProxyServer({
-  target: `http://127.0.0.1:${config.internalPort}`,
-  ws: true,
-  xfwd: true,
-});
-
-function stripFrameHeaders(headers, prefix = "", request = null) {
-  if (prefix && headers.location && String(headers.location).startsWith("/")) {
-    const location = String(headers.location);
-    if (!location.startsWith(`${prefix}/`)) {
-      headers.location = `${prefix}${location}`;
-    }
-  }
-  applyFraming(headers, frameAncestors(config, request?.headers.host, request?._bridgeFrame));
-}
-
-proxy.on("proxyRes", (proxyResponse, request) => {
-  stripFrameHeaders(proxyResponse.headers, request._bridgePrefix || "", request);
-  scopeCookies(proxyResponse.headers, request._bridgePrefix || "");
-  const dropped = dropDsmCookies(proxyResponse.headers, config.sessionCookieBase);
-  if (dropped.length) log("warn", "app cookies named like DSM's were dropped", { dropped });
-});
-
-/**
- * A visitor without a session on one of the app's public paths: no identity headers, and of the
- * cookies only those the app lists. In particular not the app's own login cookie, which could
- * otherwise outlast a revoked DSM privilege.
- */
-function makeAnonymous(request) {
-  applyIdentity(request.headers, null, false);
-  const cookie = publicCookieHeader(
-    request.headers.cookie,
-    config.publicCookies,
-    config.sessionCookieBase,
-  );
-  if (cookie) {
-    request.headers.cookie = cookie;
-  } else {
-    delete request.headers.cookie;
-  }
-}
-
-/** On the app's own ports, a public path the app may serve without a session; else null. */
-function ownPublicTarget(request) {
-  return config.ownOrigin ? publicTarget(request.url, config.publicPaths) : null;
-}
-
-/** The request's cookies the app may see: none of the bridge's, and none of DSM's. */
-function appCookies(header) {
-  return withoutDsmCookies(auth.stripCookies(header));
-}
-
-// The bridge's own pages, in the browser's language. Inside the DSM window the wrapper shows the
-// real state instead, in the user's DSM language.
-const PAGE_TEXTS = {
-  en: {
-    starting: "Starting {app}",
-    notAnswering: "The app is not answering yet. This page reloads by itself.",
-    signInTitle: "Sign in required",
-    signIn: "Sign in to open {app}",
-    signInBody:
-      "Open {app} from the DSM desktop. Its icon signs this window in with your DSM account.",
-    openDsm: "Open DSM",
-    reachableTitle: "{app} is reachable",
-    reachable: "{app} now opens in DSM. You can close this tab.",
-  },
-  de: {
-    starting: "{app} wird gestartet",
-    notAnswering: "Die App antwortet noch nicht. Diese Seite lädt sich selbst neu.",
-    signInTitle: "Anmeldung erforderlich",
-    signIn: "Melden Sie sich an, um {app} zu öffnen",
-    signInBody:
-      "Öffnen Sie {app} über den DSM-Desktop. Das Symbol meldet dieses Fenster mit Ihrem DSM-Konto an.",
-    openDsm: "DSM öffnen",
-    reachableTitle: "{app} ist erreichbar",
-    reachable: "{app} öffnet sich jetzt in DSM. Sie können diesen Tab schließen.",
-  },
-};
-
-function pageLanguage(request) {
-  return /^de\b/i.test(String(request.headers["accept-language"] || "")) ? "de" : "en";
-}
-
-function pageText(request, key) {
-  return PAGE_TEXTS[pageLanguage(request)][key].replaceAll("{app}", config.appTitle);
-}
-
-proxy.on("error", (error, request, response) => {
-  log("warn", "proxy error", { error: error.message });
-  if (response && !response.headersSent && response.writeHead) {
-    response.writeHead(502, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    response.end(
-      page({
-        language: pageLanguage(request),
-        title: pageText(request, "starting"),
-        heading: pageText(request, "starting"),
-        body: `<p>${escapeHtml(pageText(request, "notAnswering"))}</p>`,
-        // Inside the DSM window the wrapper shows the real state (starting, stopped, ...) and
-        // reloads the app when it answers; standalone tabs simply retry.
-        script:
-          "if (window.parent !== window) { parent.postMessage({ type: 'bridge:unavailable' }," +
-          " '*'); } else { setTimeout(function () { location.reload(); }, 3000); }",
-      }),
-    );
-  } else if (response && response.destroy) {
-    response.destroy();
-  }
-});
-
-/**
- * Neutral page for the bridge's own responses. It must not carry any app branding: the bridge
- * serves every packaged app the same way.
- */
-function page({ language, title, heading, body, script = "" }) {
-  return `<!doctype html>
-<html lang="${language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>${escapeHtml(title)}</title>
-<style>
-:root{color-scheme:light}
-body{font:14px/1.5 -apple-system,"Segoe UI",Roboto,system-ui,sans-serif;background:#f4f6f8;color:#3c4554;
-margin:0;display:grid;place-items:center;min-height:100vh;padding:24px;box-sizing:border-box}
-main{max-width:420px;text-align:center}
-h1{margin:0 0 6px;font-size:16px;font-weight:600;color:#1f2a37}
-p{margin:0 0 6px;color:#5b6676}
-a{color:#057feb}
-</style></head><body><main>
-<h1>${escapeHtml(heading)}</h1>
-${body}
-</main>${script ? `<script>${script}</script>` : ""}</body></html>`;
-}
-
 class HttpError extends Error {
   constructor(status, message) {
     super(message);
     this.status = status;
   }
-}
-
-function log(level, message, extra = {}) {
-  console.log(
-    JSON.stringify({
-      time: new Date().toISOString(),
-      level,
-      message,
-      ...extra,
-    }),
-  );
-}
-
-function sendJson(response, status, body) {
-  const payload = JSON.stringify(body);
-  response.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Content-Length": Buffer.byteLength(payload),
-  });
-  response.end(payload);
 }
 
 function authorized(request) {
@@ -292,25 +181,21 @@ async function readJson(request, limit = 64 * 1024) {
   }
 }
 
-function appReachable() {
+function appReachable(checkHealth = false) {
   return new Promise((resolve) => {
     const request = http.get(
       {
         host: "127.0.0.1",
         port: config.internalPort,
         path: config.appPath,
-        timeout: 1500,
+        signal: AbortSignal.timeout(1500),
         headers: { "User-Agent": "dsm-docker-bridge/1" },
       },
       (response) => {
-        response.resume();
-        resolve(response.statusCode < 500);
+        response.destroy();
+        resolve(response.statusCode >= 200 && response.statusCode < (checkHealth ? 400 : 500));
       },
     );
-    request.on("timeout", () => {
-      request.destroy();
-      resolve(false);
-    });
     request.on("error", () => resolve(false));
   });
 }
@@ -391,266 +276,6 @@ async function access() {
     });
   }
   return { folders };
-}
-
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-async function listenWithRetry(start, port, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      return await start(port);
-    } catch (error) {
-      if (error.code !== "EADDRINUSE" || Date.now() >= deadline) {
-        throw error;
-      }
-      log("info", "port busy, waiting for the previous container", { port });
-      await sleep(500);
-    }
-  }
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function isSecure(request) {
-  return (
-    Boolean(request.socket.encrypted) ||
-    String(request.headers["x-forwarded-proto"] || "").toLowerCase() === "https"
-  );
-}
-
-function forwardedPrefix(request) {
-  return String(request.headers["x-forwarded-prefix"] || "").replace(/\/+$/, "");
-}
-
-function proxyOriginAllowed(request) {
-  const { origin, host } = request.headers;
-  if (!origin && (crossSite(request.headers) || request.headers["sec-fetch-site"] === "same-site"))
-    return false;
-  return sameOrigin(origin, host, isSecure(request) ? "https" : "http", config.allowedOrigins);
-}
-
-function refuseCrossSite(response) {
-  response.writeHead(403, {
-    "Content-Type": "text/plain; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  response.end("Cross-site request refused.\n");
-}
-
-function redirectLocation(request) {
-  return `${forwardedPrefix(request)}${config.appPath}`;
-}
-
-function unauthorized(response, request) {
-  const login = dsmAddress(
-    String(request.headers.host || ""),
-    isSecure(request),
-    config.ownOrigin,
-    { http: config.dsmHttpPort, https: config.dsmHttpsPort },
-    config.appId,
-  );
-  response.writeHead(401, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-  });
-  response.end(
-    page({
-      language: pageLanguage(request),
-      title: pageText(request, "signInTitle"),
-      heading: pageText(request, "signIn"),
-      body:
-        `<p>${escapeHtml(pageText(request, "signInBody"))}</p>` +
-        `<p><a href="${escapeHtml(login)}">${escapeHtml(pageText(request, "openDsm"))}</a></p>`,
-      // Inside the DSM window the user is still signed in to DSM: ask the wrapper for a fresh
-      // bridge session instead of showing this page (sessions end after idling or a restart).
-      // The message names no secret, and the window may be on another port than the app.
-      // Opened directly on the app's own ports, go to DSM, which opens the app after sign-in.
-      script:
-        "if (window.parent !== window) { document.body.style.visibility = 'hidden';" +
-        " parent.postMessage({ type: 'bridge:reauth' }, '*'); }" +
-        (config.ownOrigin
-          ? ` else { location.replace(${JSON.stringify(login).replace(/</g, "\\u003c")}); }`
-          : ""),
-    }),
-  );
-}
-
-async function publicHandler(request, response) {
-  try {
-    const url = new URL(request.url || "/", "http://localhost");
-    if (url.pathname === "/__bridge_ping") {
-      response.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Access-Control-Allow-Origin": "*",
-      });
-      response.end(JSON.stringify({ ok: true }));
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/__bridge_reachable") {
-      // Opened from the DSM window when it cannot reach the app's own address, typically because
-      // the browser does not trust the certificate there yet. Once the visitor has accepted it,
-      // the page closes itself; the window notices the address answers and opens the app.
-      response.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      });
-      response.end(
-        page({
-          language: pageLanguage(request),
-          title: pageText(request, "reachableTitle"),
-          heading: pageText(request, "reachableTitle"),
-          body: `<p>${escapeHtml(pageText(request, "reachable"))}</p>`,
-          script: "if (window.opener) window.close();",
-        }),
-      );
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/__bridge_login") {
-      const session = auth.login(
-        url.searchParams.get("token") || "",
-        framingOrigin(url.searchParams.get("origin"), request.headers.host),
-      );
-      if (!session) {
-        unauthorized(response, request);
-        return;
-      }
-      response.writeHead(302, {
-        Location: redirectLocation(request),
-        "Set-Cookie": auth.cookie(session, isSecure(request), `${forwardedPrefix(request)}/`),
-        "Cache-Control": "no-store",
-      });
-      response.end();
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/__bridge_refresh") {
-      // The window re-checked the DSM privilege and renews this session with a new token.
-      const ok = auth.refresh(request, url.searchParams.get("token") || "");
-      response.writeHead(ok ? 204 : 401, { "Cache-Control": "no-store" });
-      response.end();
-      return;
-    }
-    const identity = auth.authenticate(request);
-    if (!identity) {
-      const target = ownPublicTarget(request);
-      if (target && ["GET", "HEAD", "POST"].includes(request.method)) {
-        makeAnonymous(request);
-        request.url = target;
-        request._bridgePrefix = "";
-        proxy.web(request, response);
-        return;
-      }
-      unauthorized(response, request);
-      return;
-    }
-    if (
-      config.authMode !== "none" &&
-      unsafeMethod(request.method) &&
-      !proxyOriginAllowed(request)
-    ) {
-      refuseCrossSite(response);
-      return;
-    }
-    if (config.identityHeaders && identity.user && !identitySecretReady) {
-      await prepareSecret();
-      if (!identitySecretReady) return sendJson(response, 503, { error: "identity-not-ready" });
-    }
-    applyIdentity(request.headers, identity, config.identityHeaders, identitySecret);
-    const cookie = appCookies(request.headers.cookie);
-    if (cookie) {
-      request.headers.cookie = cookie;
-    } else {
-      delete request.headers.cookie;
-    }
-    // Keep the backend rooted at / so unmodified OCI images do not need to
-    // know about the DSM package subpath.
-    request._bridgePrefix = forwardedPrefix(request);
-    request._bridgeFrame = identity.frame;
-    delete request.headers["x-forwarded-prefix"];
-    proxy.web(request, response);
-  } catch (error) {
-    log("warn", "public request failed", { error: error.message });
-    if (!response.headersSent) {
-      response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("The bridge could not authenticate this request.\n");
-    } else {
-      response.destroy();
-    }
-  }
-}
-
-/**
- * The app paths listed in publicPaths, for devices that fetch them without a DSM session. They
- * reach the app without identity headers and without any cookie, so the app treats them as
- * anonymous.
- */
-function anonymousHandler(request, response) {
-  const target = publicTarget(request.url, config.publicPaths);
-  if (!target || !["GET", "HEAD", "POST"].includes(request.method)) {
-    response.writeHead(404, {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    response.end("Not found\n");
-    return;
-  }
-  makeAnonymous(request);
-  request._bridgePrefix = forwardedPrefix(request);
-  delete request.headers["x-forwarded-prefix"];
-  request.url = target;
-  proxy.web(request, response);
-}
-
-async function upgradeHandler(request, socket, head) {
-  try {
-    const identity = auth.authenticate(request);
-    if (!identity) {
-      const target = ownPublicTarget(request);
-      if (target) {
-        makeAnonymous(request);
-        request.url = target;
-        delete request.headers["x-forwarded-prefix"];
-        proxy.ws(request, socket, head);
-        return;
-      }
-      socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-      return;
-    }
-    if (config.authMode !== "none" && !proxyOriginAllowed(request)) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      return;
-    }
-    if (config.identityHeaders && identity.user && !identitySecretReady) {
-      await prepareSecret();
-      if (!identitySecretReady)
-        return socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
-    }
-    applyIdentity(request.headers, identity, config.identityHeaders, identitySecret);
-    const cookie = appCookies(request.headers.cookie);
-    if (cookie) {
-      request.headers.cookie = cookie;
-    } else {
-      delete request.headers.cookie;
-    }
-    const untrack = auth.track(identity.key, () => socket.destroy());
-    socket.once("close", untrack);
-    delete request.headers["x-forwarded-prefix"];
-    proxy.ws(request, socket, head);
-  } catch (error) {
-    log("warn", "websocket authentication failed", { error: error.message });
-    socket.destroy();
-  }
 }
 
 function linkHostPath() {
@@ -911,21 +536,31 @@ async function handleControl(request, response) {
   }
   if (request.method === "POST" && url.pathname === "/session") {
     const body = await readJson(request);
-    sendJson(response, 200, {
-      token: auth.mint({
+    if (!body.user || !body.origin) throw new HttpError(400, "identity required");
+    if (!identitySecretReady) await prepareSecret();
+    if (!identitySecretReady) throw new HttpError(503, "identity-not-ready");
+    const token = crypto.randomBytes(32).toString("hex");
+    await notifyProxy({
+      type: "grant",
+      token,
+      secret: identitySecret,
+      identity: {
+        origin: body.origin,
         user: body.user,
         groups: body.groups,
         name: body.name,
         email: config.identityHeaders ? dsmEmail(String(body.user || ""), config.userDbFile) : "",
-      }),
+      },
     });
+    response.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    response.end(token);
     return;
   }
   if (request.method === "POST" && url.pathname === "/revoke") {
     const body = await readJson(request);
-    const ended = auth.revoke(String(body.user || ""));
-    if (ended) log("info", "sessions ended", { count: ended });
-    sendJson(response, 200, { ended });
+
+    await notifyProxy({ type: "revoke", user: String(body.user || "") });
+    sendJson(response, 200, { ok: true });
     return;
   }
   if (request.method === "POST" && url.pathname === "/restart") {
@@ -981,30 +616,19 @@ async function handleControl(request, response) {
   sendJson(response, 404, { error: "not found" });
 }
 
-async function startControl(port) {
+async function startControl() {
+  const socket = path.join(path.dirname(config.tokenFile), "control.sock");
+  try {
+    if (!(await fs.lstat(socket)).isSocket()) throw new Error("control socket path is occupied");
+    await fs.unlink(socket);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
   const server = http.createServer((request, response) => {
-    const url = requestUrl(request.url);
-    if (!url) {
-      sendJson(response, 400, { error: "bad request" });
-      return;
-    }
-    // DSM's same-origin nginx rule proxies /webman/3rdparty/<id>/proxy/ to the
-    // fixed localhost control port, so the desktop window needs no extra port.
-    if (url.pathname.startsWith("/__proxy/")) {
-      request.url = url.pathname.slice("/__proxy".length) + url.search;
-      publicHandler(request, response);
-      return;
-    }
-    if (url.pathname.startsWith("/__public/")) {
-      // The raw path: publicTarget normalizes it itself before checking the allowed list.
-      request.url = String(request.url).slice("/__public".length);
-      anonymousHandler(request, response);
-      return;
-    }
     handleControl(request, response).catch((error) => {
       const statusCode = error instanceof HttpError ? error.status : 500;
       log("warn", "control request failed", {
-        path: request.url,
+        path: requestUrl(request.url)?.pathname,
         error: error.message,
       });
       if (!response.headersSent) {
@@ -1014,29 +638,17 @@ async function startControl(port) {
       }
     });
   });
-  server.on("upgrade", (request, socket, head) => {
-    // Node hands the socket over without its own error handler, and http-proxy adds one only
-    // once the app accepts the upgrade. A browser that gives up while the app is still starting
-    // resets the socket, which would otherwise end the bridge.
-    socket.on("error", (error) => {
-      log("debug", "websocket client error", { error: error.message });
+
+  const mask = process.umask(0o177);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socket, resolve);
     });
-    const url = requestUrl(request.url);
-    if (!url) {
-      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-      return;
-    }
-    if (url.pathname.startsWith("/__proxy/")) {
-      request.url = url.pathname.slice("/__proxy".length) + url.search;
-      upgradeHandler(request, socket, head);
-      return;
-    }
-    socket.destroy();
-  });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, "127.0.0.1", resolve);
-  });
+  } finally {
+    process.umask(mask);
+  }
+  if (packageOwner) await fs.lchown(socket, packageOwner.uid, packageOwner.gid);
   return server;
 }
 
@@ -1067,18 +679,16 @@ async function main() {
   await syncContainerManager().catch((error) => {
     log("warn", "container manager state could not be synced", { error: error.message });
   });
-  controlServer = await listenWithRetry(startControl, config.controlPort, 20_000);
-  // The app is only reachable through DSM's own nginx, on DSM's ports; the bridge opens no
-  // public listener of its own.
-  log("info", "serving through DSM nginx", {
-    framework: config.frameworkVersion || "unknown",
-    control: `127.0.0.1:${config.controlPort}`,
-    target: `127.0.0.1:${config.internalPort}`,
-  });
-
   if (configFile) {
     await configFile.resume();
   }
+  await startWorker();
+  controlServer = await startControl();
+  log("info", "serving through DSM nginx", {
+    framework: config.frameworkVersion || "unknown",
+    proxy: `127.0.0.1:${config.controlPort}`,
+    target: `127.0.0.1:${config.internalPort}`,
+  });
 
   if (updates) {
     await updates.start();
@@ -1100,7 +710,8 @@ async function main() {
   const shutdown = () => {
     log("info", "shutting down");
     controlServer?.close();
-    proxy.close();
+
+    worker?.kill();
     setTimeout(() => process.exit(0), 500).unref();
   };
   process.on("SIGTERM", shutdown);

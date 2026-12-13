@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  SESSION_COOKIE_BASE,
   dropDsmCookies,
   onlyCookies,
   publicCookieHeader,
@@ -14,6 +15,10 @@ const prefix = "/webman/3rdparty/app/proxy";
 test("moves absolute cookie paths under the package prefix", () => {
   assert.equal(scopeCookie("id=1; Path=/; HttpOnly", prefix), `id=1; Path=${prefix}/; HttpOnly`);
   assert.equal(scopeCookie("a=1; path=/api", prefix), `a=1; path=${prefix}/api`);
+  assert.equal(
+    scopeCookie("a=1; Path=/api; Path=/", prefix),
+    `a=1; Path=${prefix}/api; Path=${prefix}/`,
+  );
 });
 
 test("leaves prefixed, relative and path-less cookies alone", () => {
@@ -59,16 +64,9 @@ test("an app on ports of its own cannot replace DSM's sign-in cookies", () => {
 
 test("an app cannot replace a bridge session cookie, and io stays its own", () => {
   const headers = {
-    "set-cookie": [
-      "[REDACTED:known:f5c3aebe2e91]=own",
-      "[REDACTED:known:f5c3aebe2e91]_other=other",
-      "io=socket",
-    ],
+    "set-cookie": [`${SESSION_COOKIE_BASE}=own`, `${SESSION_COOKIE_BASE}_other=other`, "io=socket"],
   };
-  assert.deepEqual(dropDsmCookies(headers, "[REDACTED:known:f5c3aebe2e91]"), [
-    "[REDACTED:known:f5c3aebe2e91]",
-    "[REDACTED:known:f5c3aebe2e91]_other",
-  ]);
+  assert.deepEqual(dropDsmCookies(headers), [SESSION_COOKIE_BASE, `${SESSION_COOKIE_BASE}_other`]);
   assert.deepEqual(headers["set-cookie"], ["io=socket"]);
 });
 

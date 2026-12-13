@@ -2,6 +2,7 @@
 # Lets an administrator skip the newer version on offer, so the window and DSM stop mentioning it.
 cd "$(dirname "$0")" || exit 1
 . ./auth.sh
+require_admin
 
 body=""
 if [ "${REQUEST_METHOD:-GET}" = POST ]; then
@@ -12,20 +13,15 @@ if [ "${REQUEST_METHOD:-GET}" = POST ]; then
   [ "$length" -le 4096 ] || json_error 413 size
   body=$(head -c "$length")
 fi
-require_admin
 [ "${REQUEST_METHOD:-GET}" = POST ] || json_error 405 method
 
 VAR="${SYNOPKG_PKGVAR:-/var/packages/{{id}}/var}"
 TOKEN="$(cat "$VAR/token" 2>/dev/null || true)"
-PORT="$(cat "$VAR/bridge-port" 2>/dev/null || true)"
-case "$PORT" in
-  ''|*[!0-9]*) json_error 500 bridge-port ;;
-esac
 [ -n "$TOKEN" ] || json_error 500 bridge-token
 
 out="$(bridge_curl "$TOKEN" -sS --max-time 20 -X POST \
   -H 'Content-Type: application/json' --data-binary "$body" \
-  "http://127.0.0.1:$PORT/updates" 2>/dev/null)" || json_error 502 bridge
+  "http://localhost/updates" 2>/dev/null)" || json_error 502 bridge
 case "$out" in
   '{'*) ;;
   *) json_error 502 bridge ;;

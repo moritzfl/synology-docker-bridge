@@ -27,6 +27,8 @@ services:
     # Root is required for docker.sock and for the output symlink in the share. The bridge talks
     # to the Engine API directly; /compose only carries the .env that Container Manager reads.
     user: "root"
+    security_opt:
+      - no-new-privileges:true
     environment:
       BRIDGE_TOKEN_FILE: /run/bridge/token
       BRIDGE_CONTROL_PORT: ${BRIDGE_CONTROL_PORT:-{{controlPort}}}
@@ -60,6 +62,7 @@ services:
       BRIDGE_PUBLIC_PATHS: "{{publicPaths}}"
       BRIDGE_PUBLIC_COOKIES: "{{publicCookies}}"
       BRIDGE_OWN_ORIGIN: "{{ownOrigin}}"
+      BRIDGE_PROXY_PREFIX: "{{proxyPrefix}}"
       BRIDGE_SESSION_COOKIE: "{{sessionCookie}}"
       BRIDGE_APP_ID: "SYNO.SDS.{{dsmAppName}}.Instance"
       BRIDGE_DSM_HTTP_PORT: ${DSM_HTTP_PORT:-5000}

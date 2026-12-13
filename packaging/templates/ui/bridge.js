@@ -271,9 +271,8 @@
       var self = this;
       var windowId = Ext.id(null, "{{id}}-window-");
       var iframeId = windowId + "-frame";
-      // In the fragment: no server and no Referer header sees DSM's session token.
       var wrapperUrl = BASE + "app.html?lang=" + encodeURIComponent(LANG)
-        + "&windowId=" + encodeURIComponent(windowId) + "#SynoToken=" + encodeURIComponent(token);
+        + "&windowId=" + encodeURIComponent(windowId);
       var Button = ux("Button", Ext.Button);
       var standalone = isStandalone();
       if (!standalone && launchedForTab()) {
@@ -364,8 +363,12 @@
       this.loadStatus();
       this.on("show", function () { self.loadStatus(); });
       function shown(event) {
-        if (event.origin === window.location.origin && event.data
-            && event.data.type === "bridge:shown" && event.data.windowId === windowId) {
+        var frame = document.getElementById(iframeId);
+        if (event.origin !== window.location.origin || !frame || event.source !== frame.contentWindow
+            || !event.data || event.data.windowId !== windowId) return;
+        if (event.data.type === "bridge:token-request") {
+          event.source.postMessage({ type: "bridge:token", token: _S("SynoToken") || "" }, window.location.origin);
+        } else if (event.data.type === "bridge:shown") {
           // The app answered and is on screen; a slow status probe must not call it starting.
           self.setTitle(NAME);
         }

@@ -33,7 +33,7 @@ export function createAuthenticator(config) {
     }
   }
 
-  /** Ends the open WebSockets of a session; they authenticated only when they were opened. */
+  /** Streams and WebSockets authenticated only when opened. */
   function closeSockets(entry) {
     for (const close of entry.sockets) {
       close();
@@ -69,8 +69,21 @@ export function createAuthenticator(config) {
     return null;
   }
 
+  function update(session, entry) {
+    if (
+      session.name !== entry.name ||
+      session.email !== entry.email ||
+      JSON.stringify(session.groups) !== JSON.stringify(entry.groups)
+    )
+      closeSockets(session);
+    session.groups = entry.groups;
+    session.name = entry.name;
+    session.email = entry.email;
+    session.verifiedUntil = Date.now() + verifyMs;
+  }
+
   return {
-    mint(identity) {
+    mint(identity, token = crypto.randomBytes(32).toString("hex")) {
       prune();
       const {
         user = "",
@@ -78,8 +91,8 @@ export function createAuthenticator(config) {
         name = "",
         email = "",
       } = typeof identity === "string" ? { user: identity } : identity || {};
-      const token = crypto.randomBytes(24).toString("base64url");
       oneTime.set(token, {
+        origin: identity?.origin || "",
         user: String(user),
         groups: Array.isArray(groups) ? groups.map(String) : [],
         name: String(name || ""),
@@ -90,11 +103,18 @@ export function createAuthenticator(config) {
     },
 
     /** `frame` is the DSM address the app is opened in, which may frame it during the session. */
-    login(token, frame = "") {
+    login(token, frame = "", request) {
       const entry = take(token);
-      if (!entry) {
+      if (!entry || (entry.origin && entry.origin !== frame)) {
         return null;
       }
+      const current = request && find(request);
+      if (current && current.user === entry.user && current.frame === frame) {
+        update(current, entry);
+        current.expiresAt = Date.now() + sessionMs;
+        return current.key;
+      }
+      if (current) this.logout(request);
       const session = crypto.randomBytes(32).toString("base64url");
       const now = Date.now();
       sessions.set(session, {
@@ -110,7 +130,7 @@ export function createAuthenticator(config) {
       return session;
     },
 
-    /** Registers how to end a WebSocket of the session; returns a function that removes it again. */
+    /** Registers how to end a live request; returns a function that removes it again. */
     track(key, close) {
       if (!key) {
         return () => {};
@@ -133,14 +153,31 @@ export function createAuthenticator(config) {
     refresh(request, token) {
       const entry = take(token);
       const session = entry && find(request);
-      if (!session || session.user !== entry.user) {
+      if (!session || (entry.origin && entry.origin !== request.headers.origin)) {
         return false;
       }
-      session.groups = entry.groups;
-      session.name = entry.name;
-      session.email = entry.email;
-      session.verifiedUntil = Date.now() + verifyMs;
+      if (session.user !== entry.user || (entry.origin && session.frame !== entry.origin)) {
+        if (entry.origin) this.logout(request);
+        return false;
+      }
+      update(session, entry);
       return true;
+    },
+
+    logout(request, origin) {
+      const session = find(request);
+      if (!session || (origin && session.frame !== origin)) return false;
+      closeSockets(session);
+      sessions.delete(session.key);
+      return true;
+    },
+
+    grant(request, selector) {
+      const name = `${cookieName}_grant_${selector}`;
+      const [proof] = cookieValues(request.headers.cookie, name);
+      if (!/^[a-f0-9]{16}$/.test(selector) || !/^[a-f0-9]{48}$/.test(proof)) return null;
+      const token = selector + proof;
+      return oneTime.get(token)?.origin === request.headers.origin ? { token, name } : null;
     },
 
     /** Ends every session of a user, e.g. when DSM no longer grants the app. */

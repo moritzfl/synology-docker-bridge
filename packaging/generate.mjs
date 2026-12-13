@@ -293,7 +293,7 @@ function publicLocation(id, controlPort) {
     `location ^~ /webman/3rdparty/${id}/public/ {`,
     "    proxy_set_header Host $http_host;",
     "    proxy_set_header X-Real-IP $remote_addr;",
-    "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+    "    proxy_set_header X-Forwarded-For $remote_addr;",
     "    proxy_set_header X-Forwarded-Proto $scheme;",
     `    proxy_set_header X-Forwarded-Prefix /webman/3rdparty/${id}/public;`,
     "    proxy_http_version 1.1;",
@@ -323,7 +323,8 @@ function webPortsServer(webPorts, controlPort) {
     "    location / {",
     "        proxy_set_header Host $http_host;",
     "        proxy_set_header X-Real-IP $remote_addr;",
-    "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+    "        proxy_set_header X-Forwarded-For $remote_addr;",
+    '        proxy_set_header X-Forwarded-Prefix "";',
     "        proxy_set_header X-Forwarded-Proto $scheme;",
     "        proxy_set_header Upgrade $http_upgrade;",
     '        proxy_set_header Connection "upgrade";',
@@ -331,7 +332,7 @@ function webPortsServer(webPorts, controlPort) {
     "        proxy_read_timeout 3600s;",
     "        proxy_request_buffering off;",
     "        proxy_intercept_errors off;",
-    `        proxy_pass http://127.0.0.1:${controlPort}/__proxy/;`,
+    `        proxy_pass http://127.0.0.1:${controlPort}/__app/;`,
     "    }",
     "}",
     "",
@@ -991,13 +992,14 @@ export function resolve(raw, configDir) {
     // do not tell ports apart, so each package's session cookie gets its own name.
     webPortsJson: scriptJson(webPorts),
     ownOrigin: webPorts ? "true" : "false",
+    proxyPrefix: webPorts ? "" : `/webman/3rdparty/${id}/proxy`,
+    cookiePath: webPorts ? "/" : `/webman/3rdparty/${id}/proxy/`,
     sessionCookie: webPorts ? `dsm_bridge_session_${id}` : "dsm_bridge_session",
     webPortsServer: webPorts ? webPortsServer(webPorts, config.controlPort) : "",
     webPortsServices: webPorts ? webPortsServices(id, displayName, webPorts) : "",
-    webPortsResource: webPorts
+    nginxResource: webPorts
       ? [
-          ",",
-          "        {",
+          "{",
           '          "type": "server",',
           '          "relpath": "config/server.bridge.conf",',
           '          "ports": [',
@@ -1006,7 +1008,7 @@ export function resolve(raw, configDir) {
           "          ]",
           "        }",
         ].join("\n")
-      : "",
+      : '{ "type": "dsm", "relpath": "config/dsm.bridge.conf" }',
     portConfigResource: webPorts
       ? `,\n  "port-config": {\n    "protocol-file": "config/${id}.sc"\n  }`
       : "",
@@ -1042,6 +1044,7 @@ export function resolve(raw, configDir) {
 /** Renders every template with the given values; throws on a missing value. */
 export function renderTemplates(values, target) {
   copyTree(templateDir, target, values);
+  if (values.webPortsServer) fs.rmSync(path.join(target, "config/dsm.bridge.conf"));
 }
 
 /** --check: renders the package without Docker and reports what it would build. */

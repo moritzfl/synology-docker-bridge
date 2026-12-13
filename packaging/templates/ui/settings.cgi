@@ -19,10 +19,6 @@ fi
 
 VAR="${SYNOPKG_PKGVAR:-/var/packages/{{id}}/var}"
 TOKEN="$(cat "$VAR/token" 2>/dev/null || true)"
-PORT="$(cat "$VAR/bridge-port" 2>/dev/null || true)"
-case "$PORT" in
-  ''|*[!0-9]*) json_error 500 bridge-port ;;
-esac
 [ -n "$TOKEN" ] || json_error 500 bridge-token
 
 # Private files with unpredictable names: the body may contain secrets, and the package folder is
@@ -36,7 +32,7 @@ printf '%s' "$body" >"$input"
 
 bridge_curl "$TOKEN" -sS --max-time 600 -o "$tmp" \
   -X POST -H 'Content-Type: application/json' \
-  --data-binary "@$input" "http://127.0.0.1:$PORT/apply" 2>/dev/null || json_error 502 bridge
+  --data-binary "@$input" "http://localhost/apply" 2>/dev/null || json_error 502 bridge
 if [ ! -s "$tmp" ]; then
   json_error 502 bridge
 fi

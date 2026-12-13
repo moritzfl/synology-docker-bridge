@@ -107,7 +107,7 @@ test("admin CGIs check access before storing a request body, in private files", 
 test("every CGI reaches the bridge through the stdin helper", () => {
   for (const file of scripts) {
     const text = read(file);
-    if (!text.includes("http://127.0.0.1:")) continue;
+    if (!text.includes("http://localhost/") && !text.includes("http://localhost$")) continue;
     assert.match(
       text,
       /bridge_curl "\$(TOKEN|token)"/,
