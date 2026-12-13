@@ -1,0 +1,8 @@
+# Optional matching host/guest ports for a demo built with webPorts.
+services:
+  dsm:
+    environment:
+      USER_PORTS: "8080,4386,4387"
+    ports:
+      - "127.0.0.1:4386:4386"
+      - "127.0.0.1:4387:4387"

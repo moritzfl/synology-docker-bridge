@@ -11,6 +11,7 @@
   "containerPort": 80,
   "icon": "icon.svg",
   "output": false,
+  "publicPaths": ["/bridge-health"],
   "identityHeaders": true,
   "ui": {
     "width": 1000,

@@ -1,14 +1,13 @@
-// Paths without sign-in (publicPaths): from outside the NAS, on DSM's HTTP and HTTPS ports and
-// without a DSM session, an allowed path reaches the app and everything else is the bridge's
-// "Not found". Usage: node public.mjs <package-id> <allowed app path, e.g. /media/x>
+// Anonymous requests on both schemes, through DSM or the package's own listeners.
 import { HTTP, HTTPS, logger } from "./lib.mjs";
+import httpClient from "node:http";
+import httpsClient from "node:https";
 
-const [id, allowed] = process.argv.slice(2);
-if (!id || !allowed) {
-  console.error("usage: node public.mjs <package-id> <allowed app path>");
+const [id, allowed, expected, http, https] = process.argv.slice(2);
+if (!id || !allowed || !!http !== !!https) {
+  console.error("usage: node public.mjs <package-id> <allowed app path> [expected [http https]]");
   process.exit(2);
 }
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 const log = logger();
 let failed = 0;
 const check = (label, ok, detail = "") => {
@@ -17,33 +16,69 @@ const check = (label, ok, detail = "") => {
 };
 const BRIDGE_404 = "Not found\n";
 
-async function get(base, path, headers = {}) {
-  const response = await fetch(`${base}/webman/3rdparty/${id}/public${path}`, {
-    headers,
-    redirect: "manual",
+function get(base, path) {
+  // Pass the path separately so URL normalization does not erase the cases under test.
+  const url = new URL(base);
+  const client = url.protocol === "https:" ? httpsClient : httpClient;
+  return new Promise((resolve, reject) => {
+    const req = client.get(
+      url,
+      {
+        path: url.pathname.replace(/\/$/, "") + path,
+        rejectUnauthorized: false,
+        signal: AbortSignal.timeout(15_000),
+      },
+      (response) => {
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => {
+          body += chunk;
+        });
+        response.on("error", reject);
+        response.on("end", () => resolve({ status: response.statusCode, body }));
+      },
+    );
+    req.on("error", reject);
   });
-  return { status: response.status, body: await response.text() };
 }
 
-for (const base of [HTTP, HTTPS]) {
-  const scheme = base.startsWith("https") ? "HTTPS" : "HTTP";
+for (const [dsm, port] of [
+  [HTTP, http],
+  [HTTPS, https],
+]) {
+  const address = new URL(dsm);
+  const scheme = address.protocol === "https:" ? "HTTPS" : "HTTP";
+  const ui = `${address.origin}/webman/3rdparty/${id}`;
+  if (port) {
+    address.port = port;
+    for (const prefix of ["public", "proxy"]) {
+      const other = await get(`${ui}/${prefix}`, allowed);
+      check(
+        `${scheme}: DSM /${prefix} does not expose the app`,
+        other.status !== 200 || other.body.trim() !== expected,
+      );
+    }
+  }
+  const base = port ? address.origin : `${ui}/public`;
   const app = await get(base, allowed);
   check(
     `${scheme}: ${allowed} reaches the app without signing in`,
-    app.body !== BRIDGE_404 && app.status !== 401,
+    app.status === 200 &&
+      app.body !== BRIDGE_404 &&
+      (expected ? app.body.trim() === expected : !!app.body.trim()),
     `HTTP ${app.status}`,
   );
   for (const path of [
     "/",
     "/login",
-    `${allowed}/../../`,
-    `${allowed.replace(/\/[^/]*$/, "")}/%2e%2e/login`,
-    `${allowed.replace(/\/[^/]*$/, "")}/..%2flogin`,
+    `${allowed}/../login`,
+    `${allowed}/%2e%2e/login`,
+    `${allowed}/..%2flogin`,
   ]) {
     const other = await get(base, path);
     check(
-      `${scheme}: ${path} is not found`,
-      other.status === 404 && other.body === BRIDGE_404,
+      `${scheme}: ${path} is not served anonymously`,
+      port ? other.status === 401 : other.status === 404 && other.body === BRIDGE_404,
       `HTTP ${other.status}`,
     );
   }
