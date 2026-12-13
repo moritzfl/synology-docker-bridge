@@ -1,11 +1,14 @@
 // Drives one package window in a real DSM desktop as an administrator: open, toolbar, folder
 // dialog and move, phone access, a hung app's Restart, silent re-login after the bridge loses its
 // sessions, and the stopped state. Usage: node window.mjs <package-id> <DSM app class>
-import { chromium } from "@playwright/test";
+import { chromium, expect } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import {
   HTTPS,
   OUTPUT,
+  accessDialog,
   appFrame,
+  checkPackage,
   enterCredentials,
   guest,
   launch,
@@ -21,6 +24,7 @@ if (!id || !app) {
   console.error("usage: node window.mjs <package-id> <SYNO.SDS.X.Instance>");
   process.exit(2);
 }
+checkPackage(id, app);
 const log = logger();
 const shot = (name) => `${OUTPUT}${id}-${name}.png`;
 const browser = await chromium.launch();
@@ -28,6 +32,8 @@ const { page } = await signIn(browser, HTTPS);
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
 let failed = 0;
+let frozen = false;
+let stoppedByTest = false;
 const check = (label, ok, detail = "") => {
   log(`${ok ? "PASS" : "FAIL"} ${label}${detail ? ` (${detail})` : ""}`);
   if (!ok) failed++;
@@ -55,6 +61,15 @@ try {
     return response.json();
   });
   const hasMenu = hasOutput || (access.folders || []).length > 0;
+  // Package-user apps automatically open this modal on launch and after a folder change.
+  // access.mjs exercises its permissions separately.
+  const closeAccess = async () => {
+    if (!access.folders?.some((folder) => !(folder.exists && folder.read && folder.write))) return;
+    const dialog = accessDialog(page);
+    await dialog.locator("button", { hasText: "Close" }).click({ timeout: 60_000 });
+    await dialog.waitFor({ state: "hidden" });
+  };
+  await closeAccess();
   log(
     `status: ${status.state}, reachable ${status.reachable}, framework ${status.framework || "?"}, output ${hasOutput}`,
   );
@@ -96,7 +111,8 @@ try {
     // A click in the app lands in its frame, which DSM's menu handling never sees.
     await win.locator(".x-toolbar button", { hasText: "Manage" }).click();
     await page.locator(".x-menu:visible").first().waitFor();
-    await win.locator(`iframe[src*="/${id}/app.html"]`).click({ position: { x: 5, y: 200 } });
+    // Keep clear of DSM's resize handle along the left edge.
+    await win.locator(`iframe[src*="/${id}/app.html"]`).click({ position: { x: 24, y: 200 } });
     await page.waitForTimeout(500);
     check(
       "a click in the app closes the Manage menu",
@@ -196,29 +212,60 @@ try {
     await page.screenshot({ path: shot("2-folder-invalid") });
     await dialog.locator('button:has-text("Cancel")').click();
 
+    if (!/^\/volume\d+\/[a-zA-Z0-9][\w.-]*$/.test(parent))
+      throw new Error("unexpected output share");
     const original = guest(`readlink ${parent}/.${id}-folder`).trim();
-    guest(`echo e2e > ${parent}/${original}/marker-e2e.txt`);
-    for (const target of [`${original}-moved`, original]) {
-      dialog = await dialogFor();
-      await dialog.locator('input[type="text"]').first().fill(`${parent}/${target}`);
-      await dialog.locator('button:has-text("Save")').click();
-      const at = Date.now();
-      await dialog.waitFor({ state: "hidden", timeout: 300_000 });
-      await waitForApp(page, id, log, `move to ${target}`);
-      const there = guest(
-        `readlink ${parent}/.${id}-folder; ls ${parent}/${target} | grep -c marker-e2e.txt || true`,
-      )
-        .trim()
-        .split("\n");
-      check(
-        `moved to ${target}`,
-        there[0] === target && there[1] === "1",
-        `${Math.round((Date.now() - at) / 1000)}s`,
+    if (!/^[\w-][\w.-]*$/.test(original) || status.outputDir !== `${parent}/${original}`)
+      throw new Error("unexpected output path");
+    // Test moves between two disposable folders. Don't move existing output, even temporarily.
+    const fixture = `bridge-test-${randomUUID()}`;
+    const source = `${fixture}/source`;
+    const moved = `${fixture}/moved`;
+    const marker = `marker-${randomUUID()}.txt`;
+    const selectFolder = (target) =>
+      wrapperFrame(page, id).evaluate(async (outputDir) => {
+        const response = await fetch("settings.cgi", {
+          method: "POST",
+          headers: { "X-SYNO-TOKEN": window.parent._S("SynoToken") },
+          body: JSON.stringify({ outputDir, moveExisting: false }),
+        });
+        if ((await response.json()).outputDir !== outputDir)
+          throw new Error(`failed selecting ${outputDir}`);
+      }, `${parent}/${target}`);
+    guest(`mkdir ${parent}/${fixture}`);
+    try {
+      guest(
+        `mkdir ${parent}/${source} ${parent}/${moved} && (set -C; echo e2e > ${parent}/${source}/${marker})`,
+      );
+      await selectFolder(source);
+      for (const target of [moved, source]) {
+        dialog = await dialogFor();
+        await dialog.locator('input[type="text"]').first().fill(`${parent}/${target}`);
+        await dialog.locator('button:has-text("Save")').click();
+        const at = Date.now();
+        await dialog.waitFor({ state: "hidden", timeout: 300_000 });
+        await waitForApp(page, id, log, `move to ${target}`);
+        await closeAccess();
+        const there = guest(
+          `readlink ${parent}/.${id}-folder; grep -c '^e2e$' ${parent}/${target}/${marker} || true`,
+        )
+          .trim()
+          .split("\n");
+        check(
+          `moved to ${target}`,
+          there[0] === target && there[1] === "1",
+          `${Math.round((Date.now() - at) / 1000)}s`,
+        );
+      }
+    } finally {
+      const active = guest(`readlink ${parent}/.${id}-folder`).trim();
+      if (active === moved || active === source) await selectFolder(original);
+      if (guest(`readlink ${parent}/.${id}-folder`).trim() !== original)
+        throw new Error("original output folder not restored");
+      guest(
+        `rm -f ${parent}/${source}/${marker} ${parent}/${moved}/${marker} && rmdir ${parent}/${source} ${parent}/${moved} ${parent}/${fixture}`,
       );
     }
-    guest(
-      `rm -f ${parent}/${original}/marker-e2e.txt; rmdir ${parent}/${original}-moved 2>/dev/null; true`,
-    );
   }
 
   // 4. phone access: show the Login Portal address, turning it on when it is off
@@ -227,39 +274,44 @@ try {
     .locator(".x-window:visible")
     .filter({ hasText: "Phones and browser tabs" })
     .last();
-  await phone.waitFor();
-  await page.waitForTimeout(1500);
-  if (await phone.locator('button:has-text("Turn on")').isVisible()) {
-    await phone.locator('button:has-text("Turn on")').click();
-    await page.waitForTimeout(4000);
-  }
+  const turnOn = phone.locator('button:has-text("Turn on")');
+  const turnOff = phone.locator('button:has-text("Turn off")');
+  await phone
+    .locator("button:visible")
+    .filter({ hasText: /^Turn (on|off)$/ })
+    .waitFor();
+  if (await turnOn.isVisible()) await turnOn.click();
+  await turnOff.waitFor({ timeout: 60_000 });
   const phoneText = (await phone.innerText()).replace(/\s+/g, " ");
   check("phone dialog shows the address", phoneText.includes(`/${id}/`), phoneText.slice(0, 200));
   await page.screenshot({ path: shot("3-phone") });
   // DSM regenerates its nginx config a moment after a change
-  const portalStatus = async () => {
-    await page.waitForTimeout(6000);
-    return page.evaluate(
-      async (path) => (await fetch(path, { cache: "no-store" })).status,
-      `/${id}/`,
-    );
+  const waitForPortal = async (status) => {
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            async (path) => (await fetch(path, { cache: "no-store" })).status,
+            `/${id}/`,
+          ),
+        { timeout: 60_000 },
+      )
+      .toBe(status);
   };
-  await phone.locator('button:has-text("Turn off")').click();
-  await phone.locator('button:has-text("Turn on")').waitFor({ timeout: 30_000 });
+  await waitForPortal(200);
+  await turnOff.click();
+  await turnOn.waitFor({ timeout: 60_000 });
   const offText = (await phone.innerText()).replace(/\s+/g, " ");
-  const offStatus = await portalStatus();
-  check(
-    "turning the address off removes it",
-    !offText.includes(`/${id}/`) && offStatus === 404,
-    `HTTP ${offStatus}`,
-  );
-  await phone.locator('button:has-text("Turn on")').click();
-  await phone.locator('button:has-text("Turn off")').waitFor({ timeout: 30_000 });
-  const onStatus = await portalStatus();
-  check("turning it on again brings the address back", onStatus === 200, `HTTP ${onStatus}`);
+  await waitForPortal(404);
+  check("turning the address off removes it", !offText.includes(`/${id}/`), "HTTP 404");
+  await turnOn.click();
+  await turnOff.waitFor({ timeout: 60_000 });
+  await waitForPortal(200);
+  check("turning it on again brings the address back", true, "HTTP 200");
   await phone.locator('button:has-text("Close")').click();
 
   // 5. a hung app: freeze it from the host (inside, the kernel ignores signals to PID 1)
+  frozen = true;
   guest(`for p in $(docker top ${id} -o pid | tail -n +2); do kill -STOP $p; done`);
   await wrapperFrame(page, id).evaluate(() => location.reload());
   const restart = () => wrapperFrame(page, id).getByRole("button", { name: /^Restart/ });
@@ -282,21 +334,29 @@ try {
   await page.screenshot({ path: shot("4-hung") });
   await restart().click();
   await waitForApp(page, id, log, "after restart");
+  frozen = false;
 
   // 6. the bridge restarts and forgets every session; the app must come back without a sign-in page
   guest(`docker restart ${id}-bridge >/dev/null`);
   for (let i = 0; i < 60; i++) {
     const up = guest(
-      `curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:$(cat /var/packages/${id}/var/bridge-port)/health || true`,
+      `curl -s -o /dev/null -w "%{http_code}" --unix-socket /var/packages/${id}/var/control.sock http://localhost/health || true`,
     ).trim();
     if (up === "200") break;
     await page.waitForTimeout(1000);
   }
-  await appFrame(page, id).evaluate(() => location.reload());
+  await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/__bridge_login") && response.status() === 204,
+    ),
+    appFrame(page, id).evaluate(() => location.reload()),
+  ]);
   await waitForApp(page, id, log, "re-login", 90);
   check("silent re-login after the bridge restarted", true);
 
   // 7. stopped app: Start in the window
+  stoppedByTest = true;
   guest(`docker stop ${id} >/dev/null`);
   await wrapperFrame(page, id).evaluate(() => location.reload());
   let stopped = "";
@@ -309,16 +369,19 @@ try {
     .getByRole("button", { name: /^Start/ })
     .click();
   await waitForApp(page, id, log, "start");
+  stoppedByTest = false;
   await page.screenshot({ path: shot("5-started") });
 
   const real = errors.filter((message) => !/redundant navigation/.test(message));
   check("no page errors", real.length === 0, real.join(" | "));
 } catch (error) {
   failed++;
-  log(`FAIL ${error.message.split("\n")[0]}`);
+  log(`FAIL ${error.message.slice(0, 1200)}`);
   await page.screenshot({ path: shot("error") }).catch(() => {});
 } finally {
   await browser.close();
+  if (frozen) guest(`for p in $(docker top ${id} -o pid | tail -n +2); do kill -CONT $p; done`);
+  if (stoppedByTest) guest(`docker start ${id} >/dev/null`);
 }
 log(failed ? `${id}: ${failed} check(s) failed` : `${id}: all checks passed`);
 process.exit(failed ? 1 : 0);

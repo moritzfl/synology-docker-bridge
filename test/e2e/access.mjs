@@ -2,13 +2,25 @@
 // lists the app's folders as that user sees them, opens DSM's own permission dialogs for them, and
 // checks again once a permission changed. Usage: node access.mjs <package-id> <DSM app class>
 import { chromium } from "@playwright/test";
-import { HTTPS, OUTPUT, guest, launch, logger, signIn, waitForApp, wrapperFrame } from "./lib.mjs";
+import {
+  HTTPS,
+  OUTPUT,
+  accessDialog,
+  checkPackage,
+  guest,
+  launch,
+  logger,
+  signIn,
+  waitForApp,
+  wrapperFrame,
+} from "./lib.mjs";
 
 const [id, app] = process.argv.slice(2);
 if (!id || !app) {
   console.error("usage: node access.mjs <package-id> <SYNO.SDS.X.Instance>");
   process.exit(2);
 }
+checkPackage(id, app);
 const log = logger();
 const shot = (name) => `${OUTPUT}${id}-access-${name}.png`;
 let failed = 0;
@@ -18,24 +30,33 @@ const check = (label, ok, detail = "") => {
 };
 const user = guest(`docker inspect ${id} --format '{{.Config.User}}'`).trim();
 log(`app container user: ${user}`);
-if (!/^[1-9]\d*:\d+$/.test(user)) {
+if (!/^[1-9]\d*:\d+$/.test(user) || user.split(":")[0] !== guest(`id -u ${id}`).trim()) {
   log("the app does not run as the package user; nothing to check");
   process.exit(0);
 }
 const added = [];
+function acl(folder) {
+  if (!/^\/volume\d+\/[a-zA-Z0-9][\w.-]*$/.test(folder)) throw new Error("unexpected ACL path");
+  const text = guest(`synoacltool -get '${folder}'`);
+  const entries = [...text.matchAll(/^\s*\[(\d+)]\s+(.+)$/gm)].map(([, index, rule]) => ({
+    index,
+    rule: rule.trim(),
+  }));
+  if (!entries.length) throw new Error("cannot verify original ACL");
+  return entries;
+}
+function sameRules(before, after) {
+  const rules = (list) => JSON.stringify(list.map((item) => item.rule));
+  return rules(before) === rules(after);
+}
 const browser = await chromium.launch();
 const { page } = await signIn(browser, HTTPS);
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
 
-const accessDialog = () =>
-  page
-    .locator(".x-window:visible")
-    .filter({ hasText: "Folder access" })
-    .filter({ has: page.locator('button:has-text("Check again")') })
-    .last();
+const dialog = accessDialog(page);
 const rows = () =>
-  accessDialog()
+  dialog
     .locator("tr")
     .evaluateAll((trs) => trs.map((tr) => tr.innerText.replace(/\s+/g, " ").trim()));
 
@@ -59,22 +80,17 @@ try {
 
   // Opens by itself when something needs attention, otherwise from Manage.
   if (needsAttention) {
-    await accessDialog()
-      .waitFor({ timeout: 60_000 })
-      .catch(() => {});
-    check(
-      "Folder access opens by itself when a folder needs attention",
-      await accessDialog().isVisible(),
-    );
+    await dialog.waitFor({ timeout: 60_000 }).catch(() => {});
+    check("Folder access opens by itself when a folder needs attention", await dialog.isVisible());
   }
-  if (!(await accessDialog().isVisible())) {
+  if (!(await dialog.isVisible())) {
     const win = page
       .locator(".x-window")
       .filter({ has: page.locator(`iframe[src*="/${id}/app.html"]`) })
       .first();
     await win.locator(".x-toolbar button", { hasText: "Manage" }).click();
     await page.locator(".x-menu:visible .x-menu-item", { hasText: "Folder access" }).click();
-    await accessDialog().waitFor();
+    await dialog.waitFor();
   }
   await page
     .waitForFunction(
@@ -104,7 +120,7 @@ try {
   // folder's permission tab. Closed without saving.
   for (const folder of folders) {
     const index = folders.indexOf(folder);
-    await accessDialog().locator(`a[data-folder="${index}"]`).click();
+    await dialog.locator(`a[data-folder="${index}"]`).click();
     const native = page.locator(".x-window:visible").last();
     await page.waitForTimeout(4000);
     const title = (
@@ -129,13 +145,17 @@ try {
       check(`${folder.key}: the permission tab of ${target} opens`, title.includes(target), title);
     }
     const denied = folder.exists && !(folder.read && folder.write);
-    if (denied && isShare) {
+    const before = denied && isShare ? acl(target) : null;
+    if (before && !before.some(({ rule }) => rule.startsWith(`user:${id}:`))) {
       // Grant it the way an administrator would: Read/Write for the package user, Save.
-      const row = native.locator(".x-grid3-row", { hasText: id }).first();
+      const row = native
+        .locator(".x-grid3-row")
+        .filter({ has: page.getByText(id, { exact: true }) });
+      if ((await row.count()) !== 1) throw new Error("ambiguous package user in permissions");
       await row.locator("td.x-grid3-cell").nth(2).locator(".x-grid3-cell-inner").click();
       await page.screenshot({ path: shot(`3-grant-${folder.key}`) });
+      added.push({ target, before });
       await native.locator("button", { hasText: "Save" }).click();
-      added.push(target);
       await page.waitForTimeout(8000);
       const after = (await rows()).find((text) => text.includes(folder.path)) || "";
       check(
@@ -146,7 +166,7 @@ try {
       await page.screenshot({ path: shot(`4-granted-${folder.key}`) });
       if (folder.key === "output") {
         const wrote = guest(
-          `docker exec ${id} sh -c 'touch /output-parent/.${id}-folder/.e2e-write && rm /output-parent/.${id}-folder/.e2e-write && echo wrote' 2>&1 || true`,
+          `docker exec ${id} sh -c 'file=$(mktemp /output-parent/.${id}-folder/.e2e-write.XXXXXX) && rm "$file" && echo wrote' 2>&1 || true`,
         ).trim();
         check("the app itself can now write there", wrote === "wrote", wrote);
       }
@@ -161,18 +181,33 @@ try {
     await page.waitForTimeout(2000);
   }
 
-  await accessDialog().locator("button", { hasText: "Close" }).click();
+  await dialog.locator("button", { hasText: "Close" }).click();
   check("no page errors", errors.length === 0, errors.join(" | "));
 } catch (error) {
   failed++;
   log(`FAIL ${error.message}`);
   await page.screenshot({ path: shot("error") }).catch(() => {});
 } finally {
-  for (const folder of added) {
-    // Remove only the entry this test added.
-    const acl = guest(`synoacltool -get '${folder}'`);
-    const match = new RegExp(`\\[(\\d+)] user:${id}:allow:[^ ]+ \\(level:0\\)`).exec(acl);
-    if (match) guest(`synoacltool -del '${folder}' ${match[1]}`);
+  for (const { target, before } of added.reverse()) {
+    try {
+      const after = acl(target);
+      if (sameRules(before, after)) continue;
+      const addedRule = after.find(
+        ({ rule }) => rule.startsWith(`user:${id}:allow:`) && rule.endsWith("(level:0)"),
+      );
+      if (
+        !addedRule ||
+        !sameRules(
+          before,
+          after.filter((item) => item !== addedRule),
+        )
+      )
+        throw new Error(`unexpected ACL change at ${target}`);
+      guest(`synoacltool -del '${target}' ${addedRule.index}`);
+      check(`original ACL restored at ${target}`, sameRules(before, acl(target)));
+    } catch (error) {
+      check("ACL cleanup", false, error.message);
+    }
   }
   await browser.close();
 }
