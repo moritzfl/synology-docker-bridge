@@ -14,6 +14,7 @@ async function engine(routes) {
   const server = http.createServer((request, response) => {
     const key = `${request.method} ${request.url}`;
     seen.push(key);
+    if (typeof routes[key] === "function") return routes[key](response);
     const [status, body] = routes[key] || [404, { message: `no route ${key}` }];
     response.writeHead(status, { "Content-Type": "application/json" });
     response.end(body === undefined ? "" : JSON.stringify(body));
@@ -25,6 +26,20 @@ async function engine(routes) {
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
+
+test("exec bounds output and enforces a deadline even while bytes keep arriving", async (t) => {
+  const fake = await engine({
+    "POST /containers/app/exec": [201, { Id: "check" }],
+    "POST /exec/check/start": (response) => {
+      if (fake.seen.length === 2) return response.end(Buffer.alloc(300 * 1024));
+      const interval = setInterval(() => response.write("data"), 5);
+      response.on("close", () => clearInterval(interval));
+    },
+  });
+  t.after(fake.close);
+  await assert.rejects(fake.docker.exec("app", ["check"]), /size limit/);
+  await assert.rejects(fake.docker.exec("app", ["check"], { timeout: 100 }), /timed out/);
+});
 
 test("inspect maps the fields the bridge uses and treats 404 as missing", async (t) => {
   const fake = await engine({

@@ -34,6 +34,8 @@ export function demux(buffer) {
 export function createDocker({ socketPath = "/var/run/docker.sock", timeoutMs = 60_000 } = {}) {
   function request(method, path, { timeout = timeoutMs, body, raw = false } = {}) {
     return new Promise((resolve, reject) => {
+      const limit = raw ? 256 * 1024 : 4 * 1024 * 1024;
+      if (timeout <= 0) return reject(new DockerError(504, "docker request timed out"));
       const req = http.request(
         {
           socketPath,
@@ -43,7 +45,17 @@ export function createDocker({ socketPath = "/var/run/docker.sock", timeoutMs = 
         },
         (response) => {
           const chunks = [];
-          response.on("data", (chunk) => chunks.push(chunk));
+          let length = 0;
+          response.on("data", (chunk) => {
+            length += chunk.length;
+            if (length > limit) {
+              const error = new DockerError(502, "docker response exceeded size limit");
+              reject(error);
+              response.destroy(error);
+              return;
+            }
+            chunks.push(chunk);
+          });
           response.on("end", () => {
             if (raw) {
               resolve({ status: response.statusCode, body: Buffer.concat(chunks) });
@@ -63,9 +75,12 @@ export function createDocker({ socketPath = "/var/run/docker.sock", timeoutMs = 
           response.on("error", reject);
         },
       );
-      req.setTimeout(timeout, () => {
-        req.destroy(new DockerError(504, `docker ${method} ${path} timed out`));
-      });
+      const timer = setTimeout(() => {
+        const error = new DockerError(504, `docker ${method} ${path} timed out`);
+        reject(error);
+        req.destroy(error);
+      }, timeout);
+      req.once("close", () => clearTimeout(timer));
       req.on("error", reject);
       req.end(body === undefined ? undefined : JSON.stringify(body));
     });
@@ -143,21 +158,26 @@ export function createDocker({ socketPath = "/var/run/docker.sock", timeoutMs = 
 
     /** Runs a command in the running container and returns its exit code and output. */
     async exec(container, command, { timeout = 60_000 } = {}) {
+      const deadline = Date.now() + timeout;
       const created = await request("POST", `/containers/${name(container)}/exec`, {
-        timeout: 15_000,
+        timeout: Math.min(timeout, 15_000),
         body: { Cmd: command, AttachStdout: true, AttachStderr: true, Tty: false },
       });
       if (created.status !== 201) throw fail(created, `exec in ${container}`);
       const id = created.body.Id;
       const started = await request("POST", `/exec/${name(id)}/start`, {
-        timeout,
+        timeout: deadline - Date.now(),
         raw: true,
         body: { Detach: false, Tty: false },
       });
       if (started.status !== 200) {
         throw new DockerError(started.status, `exec in ${container}: HTTP ${started.status}`);
       }
-      const inspected = await request("GET", `/exec/${name(id)}/json`, { timeout: 15_000 });
+      const inspected = await request("GET", `/exec/${name(id)}/json`, {
+        timeout: Math.min(15_000, deadline - Date.now()),
+      });
+      if (inspected.status !== 200 || inspected.body?.Running)
+        throw fail(inspected, "inspect exec");
       return { exitCode: inspected.body?.ExitCode ?? -1, output: demux(started.body) };
     },
 
