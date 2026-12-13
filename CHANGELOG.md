@@ -9,12 +9,31 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 
 ## [Unreleased]
 
+### Migration
+
+- Rebuild the whole SPK and upgrade it through Package Center. The bridge image, nginx
+  routes, CGIs and window now use a new login and control protocol. Reopen any app windows
+  left open during the upgrade.
+- For apps with `webPorts`, point bookmarks and public links at the dedicated HTTP or HTTPS
+  port. DSM's `/proxy/` and `/public/` paths no longer serve these apps.
+- Run `node packaging/generate.mjs --config app.json --check` before building. Use JSON
+  booleans and numeric ports, choose distinct host ports and avoid overlapping mounts.
+  In `appEnv`, only the four documented bridge variables expand. Literal defaults such as
+  `${APP_PUBLIC_URL:-/local}` are supported.
+- If an app normally returns an HTTP error until the user signs in, set `configFile.ready`
+  to a command that checks when it is ready after a settings change.
+
+### Changed
+
+- HTTP and WebSocket forwarding now uses Node's built-in streams. The bridge no longer
+  depends on `http-proxy` or any other npm runtime package.
+
 ### Security
 
 - DSM authorization checks numeric group membership, preserves multi-word group names and
   denies access on failed privilege lookups or unreadable deny rules.
 - The web proxy runs without root privileges. Package CGIs use a private Unix socket for
-  Docker and settings operations. Apps with `webPorts` serve app traffic only on those ports.
+  Docker and settings operations.
 - Login and refresh use browser-bound POST grants. The wrapper requests logout when it detects
   DSM sign-out. Revocation and identity changes close protected HTTP streams and WebSockets.
 - WebSocket handshakes now receive the same cookie protections as HTTP responses. The proxy
@@ -30,8 +49,7 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 - Output folder changes use no-replace moves within one share, report skipped names and undo
   partial moves after a failure or interruption. Saved paths preserve quotes and backslashes.
 - Reloading an embedded DSM window requests fresh credentials from its parent.
-- Upgrades use the new app's container port. The generator rejects conflicting ports, mounts
-  and mistyped options, and preserves literal dollar signs in `appEnv`.
+- Upgrades use the new app's container port while preserving saved settings and output paths.
 - Update checks recognize Docker Hub aliases and follow relative registry pagination links.
 
 ## [0.4.2] - 2026-11-24

@@ -495,6 +495,10 @@ CI tests Node.js 22 and 26. The bridge container stays on Node.js 22: containers
 kernel, and [Node.js 26 lists Linux 6.12 or newer for x64 Alpine/musl](https://github.com/nodejs/node/blob/v26.13.1/BUILDING.md#platform-list).
 Virtual DSM 7.2.2 uses Linux 4.4.
 
+The bridge uses Node's built-in HTTP client and streams for HTTP and WebSocket traffic.
+It has no runtime npm dependencies. CI audits the root and bridge lockfiles and scans the
+rebuilt bridge image weekly.
+
 - `npm ci` installs the formatting tool. Run `npm run format` to apply Prettier and
   `npm run format:check` to check formatting as CI does. DSM packaging templates are excluded.
 - `npm test`: bridge sessions, identity, cookies, proxy integration, Docker API mapping, recovery,
@@ -538,7 +542,3 @@ logs the version it was built from at startup (`framework`, e.g. `0.3.0+<commit>
 ## License
 
 MIT License, see [LICENSE](LICENSE).
-
-The bridge uses Node's built-in HTTP client and streams for HTTP and WebSocket traffic.
-It has no runtime npm dependencies. CI audits the npm lockfiles and scans the rebuilt
-bridge image weekly.
