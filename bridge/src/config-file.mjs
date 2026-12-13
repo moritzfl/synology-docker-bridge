@@ -187,6 +187,8 @@ export function createConfigFile({
         }
       }
       try {
+        // DSM may inherit share ACLs even on a file created with mode 0600.
+        await handle.chmod(0o600);
         await handle.writeFile(content);
         if (stat) await handle.chown(stat.uid, stat.gid);
         await handle.chmod(stat ? stat.mode & 0o777 : 0o600);
@@ -225,6 +227,15 @@ export function createConfigFile({
     return stat;
   }
 
+  function previousStat(stat, owner) {
+    if (!stat) return null;
+    // DSM reports 000 for root-owned files the app reads through a share ACL.
+    // chmod(000) on a replacement removes that ACL, including during rollback.
+    if (owner && (stat.uid === 0 || stat.uid === owner.uid) && !(stat.mode & 0o777))
+      return { ...owner, mode: 0o600 };
+    return { mode: stat.mode, uid: stat.uid, gid: stat.gid };
+  }
+
   /** Runs the app's own check on the candidate; the app reads it from its data folder. */
   async function runCheck(content, info, owner) {
     if (!check.length) return { ok: true, output: "" };
@@ -245,6 +256,7 @@ export function createConfigFile({
       }
     }
     try {
+      await handle.chmod(0o600);
       await handle.writeFile(content);
       if (owner) await handle.chown(owner.uid, owner.gid);
     } catch (error) {
@@ -487,6 +499,7 @@ export function createConfigFile({
         )
           throw new ConfigError(409, "changed");
         const versionNext = versionOf(content);
+        const previous = previousStat(stat, owner);
         remember(
           { id, state: "restarting", notes: result.output, version: versionNext },
           {
@@ -494,11 +507,11 @@ export function createConfigFile({
             previous: before,
             containerId: latest.id,
             oldStart: latest.startedAt,
-            stat: stat && { mode: stat.mode, uid: stat.uid, gid: stat.gid },
+            stat: previous,
             since: Math.floor(Date.now() / 1000) - 1,
           },
         );
-        await write(content, savedStat(stat, owner), version, () => {
+        await write(content, savedStat(previous, owner), version, () => {
           replaced = true;
         });
         // Only a start *after* replacement can count as proof on recovery.

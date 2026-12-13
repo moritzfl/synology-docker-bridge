@@ -266,6 +266,29 @@ test(
 );
 
 test(
+  "DSM mode-zero settings stay private and readable on save and rollback",
+  needsRoot,
+  async (t) => {
+    const user = { uid: 1234, gid: 1235 };
+    for (const crashes of [0, 1]) {
+      const { config, dir, read } = setup({ user: "1234:1235", crashes });
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const file = path.join(dir, "settings.py");
+      fs.chmodSync(dir, 0o755);
+      fs.chmodSync(file, 0);
+      const original = read();
+      await config.save({ content: "updated", version: versionOf(original) });
+      assert.equal((await settled(config)).state, crashes ? "restored" : "applied");
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assert.equal(
+        execFileSync("cat", [file], { ...user, encoding: "utf8" }),
+        crashes ? original : "updated",
+      );
+    }
+  },
+);
+
+test(
   "an explicit file owner works for a root launcher; rollback restores the original metadata",
   needsRoot,
   async () => {
