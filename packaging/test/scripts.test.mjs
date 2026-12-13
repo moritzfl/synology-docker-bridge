@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,6 +11,73 @@ import { fileURLToPath } from "node:url";
 const ui = fileURLToPath(new URL("../templates/ui/", import.meta.url));
 const scripts = fs.readdirSync(ui).filter((name) => /\.(cgi|sh)$/.test(name));
 const read = (name) => fs.readFileSync(path.join(ui, name), "utf8");
+
+test("CGI checks numeric membership, complete privilege lookups and validated network masks", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cgi-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(dir, "group"),
+    "administrators:x:101:\nDomain administrators Team:x:2101:\nusers:x:100:\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "auth.sh"),
+    read("auth.sh")
+      .replaceAll("/etc/group", "./group")
+      .replace("/usr/syno/synoman/webman/modules/authenticate.cgi", "authenticate")
+      .replace("/usr/bin/sqlite3", "rules_db"),
+  );
+  const run = (command, env = {}) =>
+    execFileSync(
+      "sh",
+      [
+        "-c",
+        `
+    . ./auth.sh
+    authenticate() { echo anna; }
+    id() {
+      if [ "$1" = -G ]; then echo "$GROUP_IDS"; return "$ID_STATUS"; fi
+      echo 123
+    }
+    rules_db() {
+      case "$*" in *"ID IN (100,2101)"*) ;; *) return 1 ;; esac
+      printf '%s\\n' "$RULES"
+      return "$DB_STATUS"
+    }
+    require_user
+    ${command}
+  `,
+      ],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GROUP_IDS: "100 2101",
+          ID_STATUS: "0",
+          DB_STATUS: "0",
+          RULES: "0.0.0.0|",
+          REMOTE_ADDR: "192.0.2.14",
+          HTTP_X_SYNO_TOKEN: "test",
+          ...env,
+        },
+      },
+    ).trim();
+  const admin = "if is_admin; then echo yes; else echo no; fi";
+  const allowed = "if has_app_privilege; then echo yes; else echo no; fi";
+  assert.equal(run(admin), "no");
+  assert.equal(run(admin, { GROUP_IDS: "100 101" }), "yes");
+  assert.deepEqual(JSON.parse(run("json_groups")), ["users", "Domain administrators Team"]);
+  assert.match(run(allowed, { ID_STATUS: "1" }), /"denied"/);
+  assert.match(run(allowed, { GROUP_IDS: "100 bad" }), /"denied"/);
+  assert.equal(run(allowed, { DB_STATUS: "1" }), "no");
+  assert.equal(run(allowed, { RULES: "0.0.0.0|\n|0.0.0.0" }), "no");
+  for (const mask of ["24", "255.255.255.0"]) {
+    assert.equal(run(allowed, { RULES: `192.0.2.0/${mask}|` }), "yes");
+    assert.equal(run(allowed, { RULES: `0.0.0.0|\n|192.0.2.0/${mask}` }), "no");
+  }
+  assert.equal(run(allowed, { RULES: "0.0.0.0|192.0.2.0/255.0.255.0" }), "no");
+  assert.equal(run(allowed, { RULES: "192.0.2.0/33|" }), "no");
+});
 
 test("CGIs never put the control token in a process argument", () => {
   assert.match(

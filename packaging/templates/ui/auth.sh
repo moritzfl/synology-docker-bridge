@@ -35,17 +35,20 @@ require_user() {
       *) json_error 403 origin ;;
     esac
   fi
-  user=$(/usr/syno/synoman/webman/modules/authenticate.cgi 2>/dev/null | tr -d '\r\n')
+  user=$(/usr/syno/synoman/webman/modules/authenticate.cgi 2>/dev/null) || json_error 401 auth
+  user=${user%"$(printf '\r')"}
+  case "$user" in *[[:cntrl:]]*) json_error 401 auth ;; esac
   [ -n "$user" ] || json_error 401 auth
   token="${HTTP_X_SYNO_TOKEN:-${HTTP_X_SYNOTOKEN:-}}"
-  if [ -z "$token" ]; then
-    token=$(query_get SynoToken)
-  fi
   [ -n "$token" ] || json_error 403 token
+  gids=$(id -G -- "$user" 2>/dev/null) || json_error 403 denied
+  case "$gids" in ''|*[!0-9\ ]*|*"  "*|" "*|*" ") json_error 403 denied ;; esac
 }
 
 is_admin() {
-  id -Gn -- "$user" 2>/dev/null | tr ' ' '\n' | grep -Fx administrators >/dev/null
+  admin_gid=$(awk -F: '$1=="administrators" {print $3}' /etc/group) || return 1
+  case "$admin_gid" in ''|*[!0-9]*) return 1 ;; esac
+  case " $gids " in *" $admin_gid "*) return 0 ;; *) return 1 ;; esac
 }
 
 json_string() {
@@ -70,19 +73,25 @@ bridge_curl() {
 has_app_privilege() {
   [ "{{allUsers}}" = true ] && return 0
   is_admin && return 0
-  uid=$(id -u -- "$user" 2>/dev/null)
-  gids=$(id -G -- "$user" 2>/dev/null | tr ' ' ',')
+  uid=$(id -u -- "$user" 2>/dev/null) || return 1
   case "$uid" in ''|*[!0-9]*) return 1 ;; esac
-  case "$gids" in ''|*[!0-9,]*) gids=-1 ;; esac
-  /usr/bin/sqlite3 -separator '|' /etc/synoappprivilege.db \
+  ids=$(printf '%s' "$gids" | tr ' ' ',')
+  rules=$(/usr/bin/sqlite3 -readonly -separator '|' /etc/synoappprivilege.db \
       "SELECT AllowIP, DenyIP FROM AppPrivRule WHERE App = 'SYNO.SDS.{{dsmAppName}}.Instance'
-         AND ((Type = 0 AND ID = $uid) OR (Type = 1 AND ID IN ($gids)) OR Type = 2)" 2>/dev/null \
-    | awk -F'|' -v ip="${REMOTE_ADDR:-}" '
+         AND ((Type = 0 AND ID = $uid) OR (Type = 1 AND ID IN ($ids)) OR Type = 2)" 2>/dev/null) || return 1
+  printf '%s\n' "$rules" | awk -F'|' -v ip="${REMOTE_ADDR:-}" '
+        function valid(a,  o,i) {
+          if (split(a,o,".") != 4) return 0
+          for (i=1;i<=4;i++) if (o[i] !~ /^[0-9]+$/ || o[i]+0 > 255) return 0
+          return 1
+        }
         function num(a,  o) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
         function bits(m,  o, i, n, v) {
+          if (m ~ /^[0-9]+$/ && m+0 <= 32) return m+0
+          if (!valid(m)) return -1
           split(m, o, "."); n = 0
           for (i = 1; i <= 4; i++) { v = o[i] + 0; while (v >= 128) { n++; v = (v - 128) * 2 } }
-          return n
+          return num(m) == 2^32 - 2^(32-n) ? n : -1
         }
         # deny=1: an entry this check cannot evaluate counts as a match, so it fails closed
         function matches(list, deny,  e, i, n, p, s) {
@@ -90,14 +99,17 @@ has_app_privilege() {
           for (i = 1; i <= n; i++) {
             if (e[i] == "0.0.0.0") return 1
             if (!v4) { if (deny) return 1; continue }
-            split(e[i], p, "/")
-            if (p[2] == "") { if (p[1] == ip) return 1; continue }
-            s = 2 ^ (32 - bits(p[2]))
+            if (split(e[i], p, "/") > 2 || !valid(p[1])) { if (deny) return 1; continue }
+            if (!index(e[i], "/")) { if (p[1] == ip) return 1; continue }
+            s = bits(p[2])
+            if (s < 0) { if (deny) return 1; continue }
+            s = 2 ^ (32 - s)
             if (int(num(ip) / s) == int(num(p[1]) / s)) return 1
           }
           return 0
         }
-        BEGIN { sub(/^::ffff:/, "", ip); v4 = ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ }
+        BEGIN { sub(/^::ffff:/, "", ip); v4 = valid(ip) }
+        NF != 2 { denied = 1 }
         { if ($2 != "" && matches($2, 1)) denied = 1; if ($1 != "" && matches($1, 0)) allowed = 1 }
         END { exit !(allowed && !denied) }'
 }
@@ -105,7 +117,17 @@ has_app_privilege() {
 # The user's groups as a JSON array, for the session (and the app, with identity headers).
 json_groups() {
   list=""
-  for group in $(id -Gn -- "$user" 2>/dev/null); do
+  # Resolve one numeric ID at a time: whitespace is part of a name, not a delimiter.
+  for gid in $gids; do
+    group=$(awk -F: -v id="$gid" '$3==id {print $1; exit}' /etc/group) || return 1
+    if [ -z "$group" ]; then
+      entry=$(getent group "$gid" 2>/dev/null) || return 1
+      group=${entry%%:*}
+    fi
+    case "$group" in ''|*,*|*[[:cntrl:]]*) return 1 ;; esac
+    if [ "$group" = administrators ]; then
+      is_admin && [ "$gid" = "$admin_gid" ] || return 1
+    fi
     list="$list${list:+,}\"$(json_string "$group")\""
   done
   printf '[%s]' "$list"
