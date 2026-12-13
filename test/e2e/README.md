@@ -9,8 +9,9 @@ DSM app class and any dedicated listeners from the SPK.
 
 ```sh
 cd test/e2e
+docker compose pull         # pinned multi-architecture launcher from GHCR
 docker compose up -d        # first boot under software emulation is slow
-npm install
+npm ci
 npx playwright install chromium webkit
 node setup.mjs              # creates the DSM administrator and .auth/
 ```
