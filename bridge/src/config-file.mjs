@@ -27,8 +27,8 @@ export function versionOf(content) {
 /**
  * The app's settings file in its data folder, edited from the DSM window. Saving checks the file
  * first (a command in the app's container), then restarts the app. If the app does not come back
- * and stay up, the previous file is put back and the app restarted again, so a mistake in the
- * settings never leaves the app unusable.
+ * and stay up, restore the previous file and verify that restart too. Preserve the journal
+ * when we cannot confirm either result.
  *
  * `dir` is the data folder as the bridge sees it, `containerDir` as the app sees it. `stateFile`
  * keeps a save the bridge is still watching, with the previous file, so a restart of the bridge
@@ -56,19 +56,13 @@ export function createConfigFile({
   const configuredOwner = owner ? parseFileOwner(owner) : null;
   if (owner && !configuredOwner) throw new Error("BRIDGE_CONFIG_OWNER must be numeric UID:GID");
   let job = { state: "idle" };
-  // While the app restarts with a new file: what to put back ({ previous, stat, since }).
   let pending = null;
 
   /** Records the job, and while one is pending, the previous file, before anything else. */
-  async function remember(next, nextPending = pending) {
+  function remember(next, nextPending = pending) {
+    if (stateFile) writePrivateFile(stateFile, JSON.stringify({ job: next, pending: nextPending }));
     job = next;
     pending = nextPending;
-    if (!stateFile) return;
-    try {
-      writePrivateFile(stateFile, JSON.stringify({ job, pending }));
-    } catch (error) {
-      log("warn", "settings job could not be recorded", { error: error.message });
-    }
   }
 
   /**
@@ -131,8 +125,8 @@ export function createConfigFile({
     }
   }
 
-  async function current() {
-    const opened = await openParent();
+  async function current(pinned) {
+    const opened = pinned || (await openParent());
     if (!opened) return { content: null, stat: null };
     const { handle: directory, at } = opened;
     let handle;
@@ -160,18 +154,24 @@ export function createConfigFile({
       throw new ConfigError(413, "too-large");
     } finally {
       await handle?.close();
-      await directory.close();
+      if (!pinned) await directory.close();
     }
   }
 
   /** Writes a fresh random name inside the opened folder, then renames it into place. */
-  async function write(content, stat) {
+  async function write(content, stat, expected, onReplace) {
     const opened = await openParent();
     if (!opened) throw new ConfigError(409, "not-a-file");
     const { handle: directory, at } = opened;
+    async function unchanged() {
+      if (versionOf((await current(opened)).content) !== expected)
+        throw new ConfigError(409, "changed");
+    }
     try {
       if (content === null) {
+        await unchanged();
         await fs.rm(at(name), { force: true });
+        await directory.sync();
         return;
       }
       let temporary;
@@ -190,13 +190,17 @@ export function createConfigFile({
         await handle.writeFile(content);
         if (stat) await handle.chown(stat.uid, stat.gid);
         await handle.chmod(stat ? stat.mode & 0o777 : 0o600);
+        await handle.sync();
+        await unchanged();
+        await fs.rename(at(temporary), at(name));
+        onReplace?.();
+        await directory.sync();
       } catch (error) {
         await handle.close().catch(() => {});
         await fs.rm(at(temporary), { force: true }).catch(() => {});
         throw error;
       }
       await handle.close();
-      await fs.rename(at(temporary), at(name));
     } finally {
       await directory.close();
     }
@@ -207,7 +211,7 @@ export function createConfigFile({
     if (configuredOwner) return configuredOwner;
     if (!info) throw new ConfigError(409, "config-owner");
     if (!info.user || /^(root|0)(:|$)/.test(info.user)) return null;
-    const resolvedOwner = await resolveUser(info, docker, container);
+    const resolvedOwner = await resolveUser(info, docker, info.id);
     if (!resolvedOwner) throw new ConfigError(409, "config-owner");
     return resolvedOwner;
   }
@@ -223,7 +227,7 @@ export function createConfigFile({
 
   /** Runs the app's own check on the candidate; the app reads it from its data folder. */
   async function runCheck(content, info, owner) {
-    if (!check.length || info?.state !== "running") return { ok: true, output: "" };
+    if (!check.length) return { ok: true, output: "" };
     // A random regular file directly in the app's data folder: no directory to chmod or chown,
     // and every write and ownership change happens through an open descriptor. The app can still
     // rename the entry after it is written, but that only breaks its own check; it cannot redirect
@@ -253,11 +257,16 @@ export function createConfigFile({
     try {
       const stat = await fs.lstat(candidatePath).catch(() => null);
       if (!stat || !stat.isFile()) throw new ConfigError(409, "not-a-file");
-      const result = await docker.exec(
-        container,
-        check.map((arg) => arg.replaceAll("{file}", candidate)),
-        { timeout: checkTimeoutMs },
-      );
+      const result = await docker
+        .exec(
+          info.id,
+          check.map((arg) => arg.replaceAll("{file}", candidate)),
+          { timeout: checkTimeoutMs },
+        )
+        .catch((error) => {
+          log("warn", "settings check unavailable", { error: error.message });
+          throw new ConfigError(409, "check-unavailable");
+        });
       return { ok: result.exitCode === 0, output: result.output.trim().slice(0, 8000) };
     } finally {
       await fs.rm(candidatePath, { force: true }).catch(() => {});
@@ -266,11 +275,13 @@ export function createConfigFile({
 
   /**
    * Whether the app is really up. Some apps answer with a maintenance page while they set up, so
-   * an app may name a command (`ready`) that succeeds only then; otherwise any answer counts.
+   * an app may name a command (`ready`) that succeeds only then; otherwise use HTTP health.
    */
   async function up() {
     if (!ready.length) return reachable();
-    const result = await docker.exec(container, ready, { timeout: 15_000 }).catch(() => null);
+    const result = await docker
+      .exec(pending.containerId, ready, { timeout: 15_000 })
+      .catch(() => null);
     return result?.exitCode === 0;
   }
 
@@ -278,19 +289,31 @@ export function createConfigFile({
    * After a restart the app must be up and stay up for `settleMs`, in the container that was
    * started. A crash restarts the container (a new start time) or stops it; either fails.
    */
-  async function healthy() {
+  async function healthy(startedAt) {
     const started = Date.now();
-    const first = await docker.inspect(container);
-    const startedAt = first?.startedAt || "";
     let stableSince = null;
     for (;;) {
       const info = await docker.inspect(container).catch(() => null);
-      if (!info || info.state !== "running" || info.startedAt !== startedAt) {
+      if (
+        !info ||
+        info.state !== "running" ||
+        info.startedAt !== startedAt ||
+        info.id !== pending.containerId ||
+        info.health === "unhealthy"
+      ) {
         return false;
       }
-      if (await up()) {
+      if (info.health !== "starting" && (await up())) {
         stableSince ??= Date.now();
-        if (Date.now() - stableSince >= settleMs) return true;
+        if (Date.now() - stableSince >= settleMs) {
+          // A readiness command can take seconds. Check the same instance is still serving.
+          const latest = await inspectSame();
+          return (
+            latest.state === "running" &&
+            latest.startedAt === startedAt &&
+            (!latest.health || latest.health === "healthy")
+          );
+        }
       } else {
         stableSince = null;
       }
@@ -299,32 +322,92 @@ export function createConfigFile({
     }
   }
 
-  async function restartAndWait() {
-    await docker.restart(container);
-    return healthy();
+  async function inspectSame() {
+    const info = await docker.inspect(container);
+    if (!info || info.id !== pending.containerId || !info.startedAt)
+      throw new Error("settings container changed or unavailable");
+    return info;
   }
 
-  /**
-   * Restarts the app with the new file and watches it; `step` picks up where a restarted bridge
-   * left off: "watch" when the app was already restarted, "restore" when restoring had begun.
-   */
-  async function apply({ previous, stat, since }, step = "restart") {
+  async function watchCandidate(initial) {
+    let info = initial || (await inspectSame());
+    if (!pending.confirmedStart) {
+      // A prepared journal alone does not prove that the file was in place at startup.
+      if (initial || !pending.installed || info.startedAt === pending.oldStart) {
+        await docker.restart(info.id);
+        const before = info.startedAt;
+        info = await inspectSame();
+        if (info.startedAt === before) throw new Error("restart not confirmed");
+      }
+      remember(job, { ...pending, confirmedStart: info.startedAt });
+    }
+    return healthy(pending.confirmedStart);
+  }
+
+  async function restore() {
+    const { previous, stat } = pending;
+    const before = await inspectSame();
+    const disk = versionOf((await current()).content);
+    if (disk === job.version) await write(previous, stat, job.version);
+    else if (disk !== versionOf(previous)) throw new ConfigError(409, "changed");
+    await docker.restart(before.id);
+    const info = await inspectSame();
+    if (
+      before.startedAt === info.startedAt ||
+      !(await healthy(info.startedAt)) ||
+      versionOf((await current()).content) !== versionOf(previous)
+    )
+      throw new Error("previous settings could not be confirmed");
+    remember({ ...job, state: "restored" }, null);
+  }
+
+  function failed(error) {
+    log("warn", "settings recovery incomplete", { error: error.message });
+    job = { ...job, state: "failed", log: [job.log, error.message].filter(Boolean).join("\n") };
     try {
-      if (step !== "restore") {
-        if (step === "restart" ? await restartAndWait() : await healthy()) {
-          await remember({ ...job, state: "applied" }, null);
-          log("info", "settings applied", { file });
+      remember(job);
+    } catch (journalError) {
+      log("warn", "settings journal unavailable", { error: journalError.message });
+    }
+  }
+
+  async function apply(initial) {
+    try {
+      if (!initial) await inspectSame();
+      if (job.state !== "restoring") {
+        const disk = initial ? job.version : versionOf((await current()).content);
+        if (disk !== job.version) {
+          if (!pending.installed && disk === versionOf(pending.previous)) {
+            remember({ ...job, state: "failed", log: "save interrupted before replacement" }, null);
+            return;
+          }
+          throw new ConfigError(409, "changed");
+        }
+        let failure = "";
+        const ok = await watchCandidate(initial).catch((error) => {
+          failure = error.message;
+          return false;
+        });
+        if (versionOf((await current()).content) !== job.version)
+          throw new ConfigError(409, "changed");
+        if (ok) {
+          remember({ ...job, state: "applied" }, null);
           return;
         }
-        const output = await docker.logs(container, { since, tail: 60 }).catch(() => "");
-        await remember({ ...job, state: "restoring", log: output.trim().slice(-8000) });
+        const output =
+          failure ||
+          (await docker
+            .logs(pending.containerId, { since: pending.since, tail: 60 })
+            .catch(() => ""));
+        remember(
+          { ...job, state: "restoring", log: output.trim().slice(-8000) },
+          { ...pending, restoring: true },
+        );
         log("warn", "app did not start with the new settings; restoring", { file });
       }
-      await write(previous, stat);
-      await remember({ ...job, state: (await restartAndWait()) ? "restored" : "failed" }, null);
+      await restore();
     } catch (error) {
-      log("warn", "settings could not be applied", { error: error.message });
-      await remember({ ...job, state: "failed", log: job.log || error.message }, null);
+      failed(error);
     }
   }
 
@@ -345,66 +428,104 @@ export function createConfigFile({
       return job;
     },
 
+    busy() {
+      return !!pending || job.state === "checking";
+    },
+
     /** After a restart of the bridge: sees through a save it was still watching. */
     async resume() {
       if (!stateFile) return;
       let saved;
       try {
         saved = JSON.parse(readPrivateFile(stateFile));
-      } catch {
+      } catch (error) {
+        if (error.code === "ENOENT") return;
+        throw error;
+      }
+      if (!saved?.job?.state) throw new Error("invalid settings journal");
+      job = saved.job;
+      if (!saved.pending) return;
+      pending = saved.pending;
+      if (!job.version || !pending.containerId || !pending.oldStart || pending.file !== file) {
+        job = {
+          ...job,
+          state: "failed",
+          log: "unverifiable settings journal; manual recovery required",
+        };
         return;
       }
-      if (!saved?.job?.state) return;
-      job = saved.job;
-      if (!saved.pending || !["restarting", "restoring"].includes(job.state)) return;
-      pending = saved.pending;
-      log("info", "watching the app with the new settings again", { file });
-      void apply(pending, job.state === "restoring" ? "restore" : "watch");
+      job = { ...job, state: pending.restoring ? "restoring" : "restarting" };
+      void apply();
     },
 
     /** Checks and saves `content`, then restarts the app in the background; see status(). */
     async save({ content, version }) {
       if (typeof content !== "string") throw new ConfigError(400, "invalid");
       if (Buffer.byteLength(content) > MAX_BYTES) throw new ConfigError(413, "too-large");
-      if (["checking", "restarting", "restoring"].includes(job.state)) {
+      if (pending || job.state === "checking") {
         throw new ConfigError(409, "busy");
       }
-      const { content: before, stat } = await current();
-      if (version !== versionOf(before)) throw new ConfigError(409, "changed");
-      job = { state: "checking" };
-      let result;
-      let replacement;
+      const last = job;
+      const id = crypto.randomUUID();
+      job = { state: "checking", id };
+      let replaced = false;
       try {
-        const info = !configuredOwner || check.length ? await docker.inspect(container) : null;
+        const { content: before, stat } = await current();
+        if (version !== versionOf(before)) throw new ConfigError(409, "changed");
+        const info = await docker.inspect(container);
+        if (check.length && (!info?.id || info.state !== "running"))
+          throw new ConfigError(409, "check-unavailable");
         const owner = await appOwner(info);
-        replacement = savedStat(stat, owner);
-        result = await runCheck(content, info, owner);
+        const result = await runCheck(content, info, owner);
+        if (!result.ok) return { ok: false, problem: result.output || "check failed" };
+        const latest = await docker.inspect(container);
+        if (
+          !latest?.id ||
+          !latest.startedAt ||
+          latest.id !== info?.id ||
+          latest.startedAt !== info.startedAt
+        )
+          throw new ConfigError(409, "changed");
+        const versionNext = versionOf(content);
+        remember(
+          { id, state: "restarting", notes: result.output, version: versionNext },
+          {
+            file,
+            previous: before,
+            containerId: latest.id,
+            oldStart: latest.startedAt,
+            stat: stat && { mode: stat.mode, uid: stat.uid, gid: stat.gid },
+            since: Math.floor(Date.now() / 1000) - 1,
+          },
+        );
+        await write(content, savedStat(stat, owner), version, () => {
+          replaced = true;
+        });
+        // Only a start *after* replacement can count as proof on recovery.
+        const installed = await inspectSame();
+        remember(job, { ...pending, installed: true, oldStart: installed.startedAt });
+        void apply(installed);
+        return { ok: true, id, notes: result.output, version: versionNext };
       } catch (error) {
-        job = { state: "idle" };
+        if (pending) {
+          try {
+            if (!replaced) {
+              remember(last, null);
+            } else {
+              remember(
+                { ...job, state: "restoring", log: error.message },
+                { ...pending, restoring: true },
+              );
+              void apply();
+            }
+          } catch (journalError) {
+            failed(journalError);
+          }
+        }
         throw error;
+      } finally {
+        if (job.state === "checking") job = last;
       }
-      if (!result.ok) {
-        job = { state: "idle" };
-        return { ok: false, problem: result.output || "check failed" };
-      }
-      const restore = {
-        previous: before,
-        stat: stat && { mode: stat.mode, uid: stat.uid, gid: stat.gid },
-        since: Math.floor(Date.now() / 1000) - 1,
-      };
-      await remember(
-        { state: "restarting", notes: result.output, version: versionOf(content) },
-        restore,
-      );
-      try {
-        await write(content, replacement);
-      } catch (error) {
-        await remember({ state: "idle" }, null);
-        throw error;
-      }
-      log("info", "settings saved; restarting the app", { file });
-      void apply(restore);
-      return { ok: true, notes: result.output, version: versionOf(content) };
     },
   };
 }

@@ -22,13 +22,14 @@ export function shareRoot(link, readlink = fs.readlinkSync) {
   }
 }
 
-function list(value) {
+function list(value, name) {
   try {
     const parsed = JSON.parse(value || "[]");
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string" && item))
+      return parsed;
+  } catch {}
+  // Invalid commands must not silently disable validation or change the readiness policy.
+  throw new Error(`${name} must be a JSON list of non-empty strings`);
 }
 
 export function loadConfig(env = process.env) {
@@ -61,7 +62,7 @@ export function loadConfig(env = process.env) {
     appTitle: env.BRIDGE_APP_TITLE || "Docker app",
     appPath: env.BRIDGE_APP_PATH || "/",
     authMode: env.BRIDGE_AUTH || "token",
-    allowedOrigins: list(env.BRIDGE_ALLOWED_ORIGINS),
+    allowedOrigins: list(env.BRIDGE_ALLOWED_ORIGINS, "BRIDGE_ALLOWED_ORIGINS"),
     output: env.BRIDGE_OUTPUT !== "false",
     oneTimeSeconds: integer(env.BRIDGE_ONE_TIME_SECONDS, 60),
     sessionSeconds: integer(env.BRIDGE_SESSION_SECONDS, 28800),
@@ -90,8 +91,8 @@ export function loadConfig(env = process.env) {
     // The app's settings file in its data folder, which administrators edit in the window.
     configFile: env.BRIDGE_CONFIG_FILE || "",
     configOwner: env.BRIDGE_CONFIG_OWNER || "",
-    configCheck: list(env.BRIDGE_CONFIG_CHECK),
-    configReady: list(env.BRIDGE_CONFIG_READY),
+    configCheck: list(env.BRIDGE_CONFIG_CHECK, "BRIDGE_CONFIG_CHECK"),
+    configReady: list(env.BRIDGE_CONFIG_READY, "BRIDGE_CONFIG_READY"),
     configSettleSeconds: integer(env.BRIDGE_CONFIG_SETTLE_SECONDS, 30),
     configTimeoutSeconds: integer(env.BRIDGE_CONFIG_TIMEOUT_SECONDS, 600),
     configStateFile: env.BRIDGE_CONFIG_STATE || "",

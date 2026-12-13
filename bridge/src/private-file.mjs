@@ -30,6 +30,7 @@ export function writePrivateFile(file, content, { mode = 0o600, owner } = {}) {
     fs.writeFileSync(descriptor, content);
     fs.fchmodSync(descriptor, mode);
     if (owner) fs.fchownSync(descriptor, owner.uid, owner.gid);
+    fs.fsyncSync(descriptor);
   } catch (error) {
     if (descriptor !== undefined) {
       fs.closeSync(descriptor);
@@ -40,6 +41,15 @@ export function writePrivateFile(file, content, { mode = 0o600, owner } = {}) {
   fs.closeSync(descriptor);
   try {
     fs.renameSync(temporary, file);
+    const directory = fs.openSync(
+      path.dirname(file),
+      fs.constants.O_DIRECTORY | fs.constants.O_RDONLY,
+    );
+    try {
+      fs.fsyncSync(directory);
+    } finally {
+      fs.closeSync(directory);
+    }
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;

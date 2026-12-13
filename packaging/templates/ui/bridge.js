@@ -60,6 +60,8 @@
     "too-large": "configTooLarge",
     "not-a-file": "configNotAFile",
     "config-owner": "configOwnerUnknown",
+    "check-unavailable": "configCheckUnavailable",
+    "recovery-required": "recoveryRequired",
   };
 
   // Docker states are not words users should have to learn.
@@ -795,7 +797,7 @@
               }
               win.close();
               self.notifyFrame("bridge:busy", { title: t("restarting"), message: t("configApplying") });
-              self.followConfigFile(content, result.notes);
+              self.followConfigFile(content, result.notes, result.id);
             })
             .catch(function (error) {
               win.getEl().unmask();
@@ -838,11 +840,16 @@
     },
 
     /** Follows the restart that applies saved settings, and reports how it ended. */
-    followConfigFile: function (content, notes) {
+    followConfigFile: function (content, notes, id) {
       var self = this;
       var failures = 0;
       (function poll() {
         api(BASE + "config.cgi?status=1").then(function (job) {
+          if (job.id !== id) {
+            self.notifyFrame("bridge:restarting");
+            alertBox(configLabel(), escapeHtml(explain({ code: "changed" })));
+            return;
+          }
           if (job.state === "checking" || job.state === "restarting" || job.state === "restoring") {
             if (job.state === "restoring") {
               self.notifyFrame("bridge:busy", { title: t("restarting"), message: t("configRestoring") });

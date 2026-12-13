@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createConfigFile, MAX_BYTES, versionOf } from "../src/config-file.mjs";
+import { loadConfig } from "../src/config.mjs";
 
 /** A container that restarts on request; `crashes` makes the next starts die after a moment. */
 function fakeDocker({ checkExit = 0, checkOutput = "", crashes = 0, swapCandidate = "" } = {}) {
@@ -21,7 +22,7 @@ function fakeDocker({ checkExit = 0, checkOutput = "", crashes = 0, swapCandidat
         docker.dying = 0;
         docker.startedAt = `t${++docker.starts}`;
       }
-      return { state: docker.state, startedAt: docker.startedAt, user: docker.user };
+      return { id: "c1", state: docker.state, startedAt: docker.startedAt, user: docker.user };
     },
     async restart() {
       docker.restarts++;
@@ -116,6 +117,64 @@ test("a save based on an older version is refused", async () => {
     code: "changed",
   });
   assert.equal(read(), "DEBUG = False\n");
+});
+
+test("only one same-version writer validates, restarts and owns the job", async () => {
+  const { config, docker, read } = setup();
+  const version = versionOf(read());
+  const first = config.save({ content: "first", version });
+  await assert.rejects(config.save({ content: "second", version }), { code: "busy" });
+  const saved = await first;
+  assert.ok(saved.id);
+  assert.equal((await settled(config)).id, saved.id);
+  assert.equal(docker.execs.length, 1);
+  assert.equal(docker.restarts, 1);
+  assert.equal(read(), "first");
+});
+
+test("a direct edit during validation wins, and a stopped app cannot skip a check", async () => {
+  const { config, docker, dir, read } = setup();
+  const candidate = { content: "new", version: versionOf(read()) };
+  docker.state = "exited";
+  await assert.rejects(config.save(candidate), { code: "check-unavailable" });
+  docker.state = "running";
+  docker.exec = async () => {
+    throw new Error("deadline exceeded");
+  };
+  await assert.rejects(config.save(candidate), { code: "check-unavailable" });
+  assert.equal(read(), "DEBUG = False\n");
+  assert.deepEqual(fs.readdirSync(dir), ["settings.py"]);
+  docker.exec = async () => {
+    fs.writeFileSync(path.join(dir, "settings.py"), "external");
+    return { exitCode: 0, output: "" };
+  };
+  await assert.rejects(config.save(candidate), { code: "changed" });
+  assert.equal(read(), "external");
+  assert.equal(docker.restarts, 0);
+  assert.equal(config.busy(), false);
+});
+
+test("malformed check or readiness commands cannot silently disable validation", () => {
+  for (const key of ["BRIDGE_CONFIG_CHECK", "BRIDGE_CONFIG_READY"]) {
+    for (const value of ["not json", "null", "{}", '[""]', "[false]"]) {
+      assert.throws(() => loadConfig({ [key]: value }), new RegExp(key));
+    }
+  }
+});
+
+test("an invalid target appearing during validation releases the reservation", async (t) => {
+  const { config, docker, dir, read } = setup();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const candidate = { content: "new", version: versionOf(read()) };
+  docker.exec = async () => {
+    fs.renameSync(path.join(dir, "settings.py"), path.join(dir, "external"));
+    fs.symlinkSync("external", path.join(dir, "settings.py"));
+    return { exitCode: 0, output: "" };
+  };
+  await assert.rejects(config.save(candidate), { code: "not-a-file" });
+  assert.equal(config.busy(), false);
+  assert.equal(read(), "DEBUG = False\n");
+  assert.equal(docker.restarts, 0);
 });
 
 test("a failed check leaves the file and the app alone and says why", async () => {
@@ -336,6 +395,73 @@ function restartedBridge(dir, docker, stateFile) {
   });
 }
 
+test("an unwritable journal prevents replacement", async () => {
+  const { dir, docker, read } = setup();
+  const config = restartedBridge(dir, docker, dir);
+  const before = read();
+  await assert.rejects(config.save({ content: "candidate", version: versionOf(before) }));
+  assert.equal(read(), before);
+  assert.equal(docker.restarts, 0);
+  assert.equal(config.busy(), false);
+});
+
+test("restart rejection restores the file and keeps recovery data until rollback is healthy", async () => {
+  const { dir, docker, read } = setup();
+  const state = path.join(dir, "job.json");
+  const config = restartedBridge(dir, docker, state);
+  const before = read();
+  const restart = docker.restart;
+  docker.restart = async () => {
+    throw new Error("engine offline");
+  };
+  await config.save({ content: "candidate", version: versionOf(before) });
+  assert.equal((await settled(config)).state, "failed");
+  assert.equal(read(), before);
+  assert.equal(JSON.parse(fs.readFileSync(state)).pending.previous, before);
+  docker.restart = restart;
+  const next = restartedBridge(dir, docker, state);
+  await next.resume();
+  assert.equal((await settled(next)).state, "restored");
+  assert.equal(JSON.parse(fs.readFileSync(state)).pending, null);
+});
+
+test("resuming a save confirms a real restart and preserves later edits", async () => {
+  for (const edited of [true, false]) {
+    const { dir, docker, read } = setup();
+    const state = path.join(dir, "job.json");
+    const config = restartedBridge(dir, docker, state);
+    docker.restart = () => new Promise(() => {});
+    await config.save({ content: "candidate", version: versionOf(read()) });
+    docker.startedAt = "t1";
+    if (edited) fs.writeFileSync(path.join(dir, "settings.py"), "later");
+    const next = restartedBridge(dir, docker, state);
+    await next.resume();
+    assert.equal((await settled(next)).state, edited ? "failed" : "applied");
+    assert.equal(read(), edited ? "later" : "candidate");
+    assert.equal(!!JSON.parse(fs.readFileSync(state)).pending, edited);
+  }
+});
+
+test("recovery never restarts a replacement container or overwrites its settings", async () => {
+  const { dir, docker, read } = setup();
+  const state = path.join(dir, "job.json");
+  const config = restartedBridge(dir, docker, state);
+  docker.restart = () => new Promise(() => {});
+  await config.save({ content: "candidate", version: versionOf(read()) });
+  docker.inspect = async () => ({ id: "replacement", state: "running", startedAt: "t1" });
+  let restarts = 0;
+  docker.restart = async () => {
+    restarts++;
+  };
+  const next = restartedBridge(dir, docker, state);
+  await next.resume();
+  assert.equal((await settled(next)).state, "failed");
+  assert.ok(next.busy());
+  assert.equal(read(), "candidate");
+  assert.equal(restarts, 0);
+  assert.equal(JSON.parse(fs.readFileSync(state)).pending.containerId, "c1");
+});
+
 test("a bridge restarted while watching a save restores a file the app did not start with", async () => {
   const { dir, docker, read } = setup({ noCheck: true });
   const stateFile = path.join(dir, "job.json");
@@ -349,7 +475,7 @@ test("a bridge restarted while watching a save restores a file the app did not s
   assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
 
   docker.restart = restart;
-  docker.dying = Date.now() + 10; // the app keeps failing with the new file
+  docker.crashes = 1;
   const second = restartedBridge(dir, docker, stateFile);
   await second.resume();
   const job = await settled(second);
@@ -376,7 +502,7 @@ test("a bridge restarted while watching a save keeps it when the app stays up", 
   await second.resume();
   assert.equal((await settled(second)).state, "applied");
   assert.equal(read(), "DEBUG = True\n");
-  assert.equal(docker.restarts, 0, "the app was already restarting; it is only watched");
+  assert.equal(docker.restarts, 1, "the unchanged start time requires a restart");
 });
 
 test("a bridge restarted while restoring finishes restoring", async () => {
@@ -386,8 +512,16 @@ test("a bridge restarted while restoring finishes restoring", async () => {
   fs.writeFileSync(
     stateFile,
     JSON.stringify({
-      job: { state: "restoring", log: "Traceback" },
-      pending: { previous: "DEBUG = False\n", stat: null, since: 0 },
+      job: { state: "restoring", version: versionOf(read()), log: "Traceback" },
+      pending: {
+        file: "settings.py",
+        oldStart: "t0",
+        containerId: "c1",
+        restoring: true,
+        previous: "DEBUG = False\n",
+        stat: null,
+        since: 0,
+      },
     }),
   );
   const bridge = restartedBridge(dir, docker, stateFile);
