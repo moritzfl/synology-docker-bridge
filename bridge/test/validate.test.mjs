@@ -3,13 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  ensureFolder,
-  hostPath,
-  isInside,
-  normalizeDirectory,
-  realFolder,
-} from "../src/validate.mjs";
+import { openFolder, hostPath, isInside, normalizeDirectory } from "../src/validate.mjs";
 
 test("normalizes a folder below the allowed root", () => {
   assert.equal(
@@ -21,6 +15,8 @@ test("normalizes a folder below the allowed root", () => {
 test("rejects traversal and the volume root itself", () => {
   assert.throws(() => normalizeDirectory("/volume1/../etc", "/volume1"));
   assert.throws(() => normalizeDirectory("/volume1", "/volume1"));
+  assert.throws(() => normalizeDirectory("/volume1/", "/volume1"));
+  assert.throws(() => normalizeDirectory("/volume1/abc\nxyz", "/volume1"));
   assert.throws(() => normalizeDirectory("relative/path", "/volume1"));
 });
 
@@ -39,19 +35,15 @@ test("checks realpath containment", () => {
 test("creates missing folders below the root and refuses symlinks on the way", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "folder-root-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "folder-outside-"));
-  const created = await ensureFolder(root, path.join(root, "a/b"));
-  assert.equal(created, path.join(fs.realpathSync(root), "a/b"));
-  assert.equal(fs.statSync(created).isDirectory(), true);
-  assert.equal(
-    await ensureFolder(root, path.join(root, "a")),
-    path.join(fs.realpathSync(root), "a"),
-  );
+  const created = await openFolder(root, "a/b", true);
+  assert.equal(fs.realpathSync(created.path), path.join(fs.realpathSync(root), "a/b"));
+  await created.close();
   fs.symlinkSync(outside, path.join(root, "link"));
-  await assert.rejects(ensureFolder(root, path.join(root, "link/sub")), /outside/);
-  await assert.rejects(ensureFolder(root, path.join(root, "link")), /outside/);
-  await assert.rejects(realFolder(root, path.join(root, "link")), /outside/);
-  fs.symlinkSync(created, path.join(root, "inside"));
-  await assert.rejects(realFolder(root, path.join(root, "inside")), /outside/);
+  await assert.rejects(openFolder(root, "link/sub", true), /outside/);
+  await assert.rejects(openFolder(root, "link", true), /outside/);
+  await assert.rejects(openFolder(root, "link"), /outside/);
+  fs.symlinkSync(path.join(root, "a/b"), path.join(root, "inside"));
+  await assert.rejects(openFolder(root, "inside"), /outside/);
   assert.equal(fs.readdirSync(outside).length, 0, "nothing is created through the link");
 });
 

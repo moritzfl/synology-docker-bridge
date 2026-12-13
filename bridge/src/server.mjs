@@ -15,7 +15,8 @@ import * as dotenv from "./dotenv.mjs";
 import { createDocker } from "./docker.mjs";
 import { pruneSuperseded } from "./images.mjs";
 import { writePrivateFile } from "./private-file.mjs";
-import { ensureFolder, hostPath, isInside, normalizeDirectory, realFolder } from "./validate.mjs";
+import { hostPath, normalizeDirectory } from "./validate.mjs";
+import { createOutput } from "./output.mjs";
 
 const config = loadConfig();
 const docker = createDocker({ socketPath: config.dockerSocket });
@@ -36,7 +37,9 @@ if (config.output) {
     ? path.posix.join(config.allowedRoot, config.outputSubdir)
     : config.defaultOutputDir;
   const saved = env[config.outputKey];
-  if (!saved || !isInside(config.allowedRoot, saved) || saved === config.allowedRoot) {
+  try {
+    env[config.outputKey] = normalizeDirectory(saved, config.allowedRoot);
+  } catch {
     env[config.outputKey] = defaultDir;
   }
 }
@@ -54,6 +57,20 @@ function writeEnv() {
 writeEnv();
 
 let outputDir = env[config.outputKey];
+const output = config.output
+  ? createOutput({
+      config,
+      docker,
+      log,
+      journal: path.join(path.dirname(config.tokenFile), "output-job.json"),
+      save(value) {
+        env[config.outputKey] = value;
+        env[config.outputContainerKey] = containerLinkPath();
+        writeEnv();
+        outputDir = value;
+      },
+    })
+  : null;
 // Shared with the app through its data folder; see identity.mjs.
 let identitySecret = "";
 // False while a named app user has not been resolved yet, so a later request can retry.
@@ -278,89 +295,8 @@ async function access() {
   return { folders };
 }
 
-function linkHostPath() {
-  return path.posix.join(config.hostRoot, config.outputLink);
-}
-
 function containerLinkPath() {
   return path.posix.join(config.outputContainerRoot, config.outputLink);
-}
-
-async function pointLink(target) {
-  const root = await fs.realpath(config.hostRoot);
-  let host;
-  try {
-    host = await fs.realpath(hostPath(target, config.allowedRoot, config.hostRoot));
-  } catch {
-    throw new HttpError(400, "folder is outside the output volume");
-  }
-  const relative = path.posix.relative(root, host);
-  if (!relative || relative.startsWith("..")) {
-    throw new HttpError(400, "folder is outside the output volume");
-  }
-  const link = linkHostPath();
-  const stat = await fs.lstat(link).catch((error) => {
-    if (error.code !== "ENOENT") {
-      throw error;
-    }
-    return null;
-  });
-  if (stat && !stat.isSymbolicLink()) {
-    throw new HttpError(409, "the output link path is occupied by a real folder");
-  }
-  const temporary = `${link}.tmp.${crypto.randomBytes(8).toString("hex")}`;
-  await fs.symlink(relative, temporary, "dir");
-  try {
-    await fs.rename(temporary, link);
-  } catch (error) {
-    await fs.rm(temporary, { force: true });
-    throw error;
-  }
-}
-
-async function ensureLink() {
-  const link = linkHostPath();
-  try {
-    const stat = await fs.lstat(link);
-    if (!stat.isSymbolicLink()) {
-      // A real directory from an older layout: leave it alone rather than
-      // destroying user data. The app keeps using the explicit path in that case.
-      log("warn", "output link path is not a symlink", { link });
-      return;
-    }
-  } catch (error) {
-    if (error.code !== "ENOENT") {
-      throw error;
-    }
-  }
-  const root = await fs.realpath(config.hostRoot);
-  const host = await ensureFolder(
-    config.hostRoot,
-    hostPath(outputDir, config.allowedRoot, config.hostRoot),
-  );
-  await pointLink(outputDir);
-  await removeLegacyLink(path.posix.relative(root, host));
-}
-
-// Earlier versions used one link name for every package. Drop it once it is ours; another
-// package's link (pointing elsewhere) stays until that package upgrades too.
-const LEGACY_LINK = ".bridge-current";
-
-async function removeLegacyLink(relative) {
-  if (config.outputLink === LEGACY_LINK) {
-    return;
-  }
-  const legacy = path.posix.join(config.hostRoot, LEGACY_LINK);
-  try {
-    if ((await fs.readlink(legacy)) === relative) {
-      await fs.rm(legacy);
-      log("info", "removed shared output link of an earlier version", { link: legacy });
-    }
-  } catch (error) {
-    if (error.code !== "ENOENT" && error.code !== "EINVAL") {
-      log("warn", "earlier output link could not be checked", { error: error.message });
-    }
-  }
 }
 
 /**
@@ -404,112 +340,38 @@ async function syncContainerManager() {
   }
 }
 
-async function ensureOutput(value, moveExisting) {
-  if (!config.output) {
-    throw new HttpError(400, "this app has no output folder");
-  }
-  const target = normalizeDirectory(value, config.allowedRoot);
-  if (target === config.allowedRoot) {
-    throw new HttpError(400, "choose a folder below the output volume");
-  }
-  if (target === outputDir) {
-    return { ...(await status(true)), moved: [], skipped: [] };
-  }
-  const previous = outputDir;
-  if (isInside(previous, target)) {
-    throw new HttpError(400, "choose a folder outside the current output folder");
-  }
-
-  let moved = [];
-  let skipped = [];
-  await docker.stop(config.container);
-  let host;
-  let previousHost;
-  try {
-    host = await ensureFolder(
-      config.hostRoot,
-      hostPath(target, config.allowedRoot, config.hostRoot),
-    );
-    previousHost = await realFolder(
-      config.hostRoot,
-      hostPath(previous, config.allowedRoot, config.hostRoot),
-    ).catch((error) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-  } catch {
-    await docker.start(config.container).catch(() => {});
-    throw new HttpError(400, "folder escapes the allowed volume");
-  }
-  try {
-    if (moveExisting) {
-      ({ moved, skipped } = await moveEntries(previousHost, host));
-    }
-
-    await pointLink(target);
-    outputDir = target;
-    env[config.outputKey] = target;
-    env[config.outputContainerKey] = containerLinkPath();
-    writeEnv();
-    await docker.start(config.container);
-  } catch (error) {
-    outputDir = previous;
-    env[config.outputKey] = previous;
-    env[config.outputContainerKey] = containerLinkPath();
-    writeEnv();
-    await pointLink(previous).catch(() => {});
-    await docker.start(config.container).catch(() => {});
-    throw error;
-  }
-  log("info", "output folder changed", { outputDir, moved: moved.length, skipped: skipped.length });
-  return { ...(await status(true)), moved, skipped };
+let changing = false;
+function assertIdle() {
+  if (configFile?.busy() && configFile.status().state === "failed")
+    throw new HttpError(409, "recovery-required");
+  if (changing || configFile?.busy()) throw new HttpError(409, "busy");
+  if (output?.pending()) throw new HttpError(409, "recovery-required");
 }
 
-// Moves the old output folder's entries to the new one; names that already exist there stay.
-async function moveEntries(from, to) {
-  const moved = [];
-  const skipped = [];
-  if (!from) {
-    return { moved, skipped };
-  }
+async function apply({ outputDir: value, moveExisting, restart }) {
+  assertIdle();
+  changing = true;
   try {
-    for (const entry of await fs.readdir(from)) {
-      if (entry === config.outputLink) {
-        continue;
+    let result = { moved: [], skipped: [] };
+    if (value !== undefined) {
+      if (!output) throw new HttpError(400, "this app has no output folder");
+      const target = normalizeDirectory(value, config.allowedRoot);
+      if (target !== outputDir) {
+        result = await output.change(outputDir, target, moveExisting !== false);
+        restart = false;
       }
-      const source = path.posix.join(from, entry);
-      const destination = path.posix.join(to, entry);
-      if (await exists(destination)) {
-        skipped.push(entry);
-        continue;
-      }
-      // Both directories are on the same mounted share. Rename the entry itself; never
-      // descend into a destination that became a directory or symlink.
-      await fs.rename(source, destination);
-      moved.push(entry);
     }
+    if (restart) await docker.restart(config.container);
+    return { ...(await status(true)), ...result };
   } catch (error) {
-    if (error.code !== "ENOENT") {
-      throw error;
+    if (output?.pending()) {
+      log("error", "output recovery required", { error: error.message });
+      throw new HttpError(409, "recovery-required");
     }
-  }
-  return { moved, skipped };
-}
-
-async function exists(file) {
-  try {
-    await fs.lstat(file);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
     throw error;
+  } finally {
+    changing = false;
   }
-}
-
-async function restart() {
-  await docker.restart(config.container);
-  log("info", "application restarted", { container: config.container });
-  return status(true);
 }
 
 async function handleControl(request, response) {
@@ -564,12 +426,12 @@ async function handleControl(request, response) {
     return;
   }
   if (request.method === "POST" && url.pathname === "/restart") {
-    sendJson(response, 200, await restart());
+    sendJson(response, 200, await apply({ restart: true }));
     return;
   }
   if (request.method === "POST" && url.pathname === "/output") {
     const body = await readJson(request);
-    sendJson(response, 200, await ensureOutput(body.path, body.moveExisting !== false));
+    sendJson(response, 200, await apply({ outputDir: body.path, moveExisting: body.moveExisting }));
     return;
   }
   if (url.pathname === "/updates" && updates) {
@@ -592,7 +454,9 @@ async function handleControl(request, response) {
       } else if (request.method === "GET") {
         sendJson(response, 200, await configFile.read());
       } else if (request.method === "POST") {
-        sendJson(response, 200, await configFile.save(await readJson(request, 1024 * 1024)));
+        const body = await readJson(request, 1024 * 1024);
+        assertIdle();
+        sendJson(response, 200, await configFile.save(body));
       } else {
         sendJson(response, 405, { error: "method" });
       }
@@ -604,13 +468,7 @@ async function handleControl(request, response) {
   }
   if (request.method === "POST" && url.pathname === "/apply") {
     const body = await readJson(request);
-    if (body.restart) {
-      await docker.restart(config.container);
-    }
-    if (body.outputDir) {
-      await ensureOutput(body.outputDir, body.moveExisting !== false);
-    }
-    sendJson(response, 200, await status(true));
+    sendJson(response, 200, await apply(body));
     return;
   }
   sendJson(response, 404, { error: "not found" });
@@ -671,11 +529,9 @@ async function prepareSecret() {
 
 async function main() {
   await prepareSecret();
-  if (config.output) {
-    await ensureLink().catch((error) => {
-      log("warn", "output link could not be prepared", { error: error.message });
-    });
-  }
+  await output?.resume(outputDir).catch((error) => {
+    log("error", "output folder preparation or recovery failed", { error: error.message });
+  });
   await syncContainerManager().catch((error) => {
     log("warn", "container manager state could not be synced", { error: error.message });
   });

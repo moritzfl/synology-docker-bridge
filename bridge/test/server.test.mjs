@@ -8,8 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createOutput, moveExclusive } from "../src/output.mjs";
+import { openFolder } from "../src/validate.mjs";
 import { SESSION_COOKIE_BASE } from "../src/cookies.mjs";
 
+const linux = {
+  skip:
+    process.platform !== "linux" || !fs.existsSync(new URL("../rename-exclusive", import.meta.url)),
+};
 const prefix = "/webman/3rdparty/demo/proxy";
 const origin = "https://nas:5001";
 
@@ -325,3 +331,133 @@ for (const own of [false, true])
       assert.equal((await web(base + "/echo", { cookie: second })).status, 401);
     },
   );
+
+test("a folder change reserves the package until the app has restarted", linux, async (t) => {
+  const { control, engine } = await fixture(t, { output: true });
+  const stopped = new Promise((resolve) => {
+    engine.onStop = resolve;
+  });
+  const changing = control("/apply", { outputDir: "/share/next", moveExisting: false });
+  const response = await stopped;
+  try {
+    assert.equal((await control("/apply", { restart: true })).status, 409);
+    assert.equal((await control("/output", { path: "/share/other" })).status, 409);
+  } finally {
+    engine.onStop = null;
+    response.writeHead(204);
+    response.end();
+  }
+  assert.equal((await changing).status, 200);
+  assert.equal(engine.stops, 1);
+  assert.equal(engine.starts, 1);
+});
+
+test(
+  "apply reports duplicates and restores the active directory on a start failure",
+  linux,
+  async (t) => {
+    const { control, hostRoot, engine, dir, logs } = await fixture(t, { output: true });
+    const file = (name) => path.join(hostRoot, name);
+    fs.mkdirSync(file("next"));
+    fs.mkdirSync(file("old/sub"));
+    fs.writeFileSync(file("old/a"), "a");
+    fs.writeFileSync(file("old/b"), "b");
+    fs.writeFileSync(file("next/b"), "other");
+    const apply = () => control("/apply", { outputDir: "/share/next" });
+    engine.fail = true;
+    assert.equal((await apply()).status, 500, logs());
+    assert.deepEqual(fs.readdirSync(file("old")).sort(), ["a", "b", "sub"]);
+    assert.equal(fs.readlinkSync(file(".current")), "old");
+    assert.match(fs.readFileSync(path.join(dir, ".env"), "utf8"), /\/share\/old/);
+    const result = await apply();
+    assert.equal(result.status, 200, result.text);
+    const data = JSON.parse(result.text);
+    assert.deepEqual(data.moved.sort(), ["a", "sub"]);
+    assert.deepEqual(data.skipped, ["b"]);
+    assert.equal(fs.readFileSync(file("old/b"), "utf8"), "b");
+    assert.equal(fs.readFileSync(file("next/b"), "utf8"), "other");
+    assert.equal(fs.readlinkSync(file(".current")), "next");
+  },
+);
+
+test(
+  "a pinned destination resists swaps and a late duplicate is never replaced",
+  linux,
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "folder-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const from = await openFolder(dir, "from", true);
+    const to = await openFolder(dir, "to", true);
+    t.after(() => Promise.all([from.close(), to.close()]));
+    fs.writeFileSync(path.join(dir, "from/a"), "source");
+    fs.renameSync(path.join(dir, "to"), path.join(dir, "old"));
+    fs.symlinkSync(os.tmpdir(), path.join(dir, "to"));
+    await assert.rejects(to.verify(), /outside/);
+    fs.writeFileSync(path.join(dir, "old/a"), "late");
+    await assert.rejects(moveExclusive(from, to, "a"), { code: "EEXIST" });
+    assert.equal(fs.readFileSync(path.join(dir, "old/a"), "utf8"), "late");
+    assert.equal(fs.readFileSync(path.join(dir, "from/a"), "utf8"), "source");
+  },
+);
+
+test(
+  "output recovery reverses an interrupted move without replacing a later edit",
+  linux,
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recovery-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const config = {
+      hostRoot: dir,
+      allowedRoot: "/share",
+      container: "test",
+      outputLink: ".current",
+    };
+    const journal = path.join(dir, "job.json");
+    const starts = [];
+    let containerId = "original";
+    let stopped = 0;
+    const docker = {
+      inspect: async () => ({ id: containerId, state: "running" }),
+      stop: async (id) => {
+        assert.equal(id, "original");
+        stopped++;
+      },
+      start: async (id) => {
+        assert.equal(id, "original");
+        starts.push("started");
+      },
+    };
+    const manager = () =>
+      createOutput({ config, journal, docker, save: (value) => starts.push(value), log: () => {} });
+    fs.mkdirSync(path.join(dir, "old"));
+    fs.symlinkSync("old", path.join(dir, ".current"));
+    fs.writeFileSync(path.join(dir, "old/a"), "original");
+    const start = docker.start;
+    docker.start = async () => {
+      containerId = "replacement";
+      throw new Error("interrupted");
+    };
+    await assert.rejects(manager().change("/share/old", "/share/new", true), /container changed/);
+    docker.start = start;
+    assert.deepEqual(starts.splice(0), ["/share/new"]);
+    await assert.rejects(manager().resume("/share/new"), /container changed/);
+    containerId = "original";
+    fs.renameSync(path.join(dir, "old"), path.join(dir, "renamed"));
+    fs.mkdirSync(path.join(dir, "old"));
+    await assert.rejects(manager().resume("/share/new"), /directories changed/);
+    assert.equal(stopped, 1, "no recovery actions against a different container or folder");
+    fs.rmdirSync(path.join(dir, "old"));
+    fs.renameSync(path.join(dir, "renamed"), path.join(dir, "old"));
+    fs.writeFileSync(path.join(dir, "old/a"), "later");
+    await assert.rejects(manager().resume("/share/new"), { code: "EEXIST" });
+    assert.equal(fs.readFileSync(path.join(dir, "old/a"), "utf8"), "later");
+    assert.deepEqual(starts, []);
+    assert.ok(manager().pending());
+    fs.renameSync(path.join(dir, "old/a"), path.join(dir, "old/later"));
+    await manager().resume("/share/new");
+    assert.deepEqual(starts, ["/share/old", "started"]);
+    assert.equal(fs.readFileSync(path.join(dir, "old/a"), "utf8"), "original");
+    assert.equal(fs.readlinkSync(path.join(dir, ".current")), "old");
+    assert.equal(manager().pending(), false);
+  },
+);

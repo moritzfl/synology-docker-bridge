@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -5,10 +6,10 @@ export function normalizeDirectory(value, allowedRoot) {
   if (typeof value !== "string" || value.trim() === "") {
     throw new Error("folder path is required");
   }
-  if (value.includes("\0")) {
-    throw new Error("folder path contains a NUL byte");
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error("folder path contains a control character");
   }
-  const normalized = path.posix.normalize(value.trim());
+  const normalized = path.posix.normalize(value.trim()).replace(/\/+$/, "");
   if (!normalized.startsWith("/")) {
     throw new Error("folder path must be absolute");
   }
@@ -19,7 +20,7 @@ export function normalizeDirectory(value, allowedRoot) {
   if (!normalized.startsWith(`${root}/`)) {
     throw new Error(`folder must be below ${root}`);
   }
-  return normalized.replace(/\/+$/, "");
+  return normalized;
 }
 
 export function hostPath(containerPath, allowedRoot, hostRoot) {
@@ -34,48 +35,40 @@ export function isInside(parent, child) {
   return target === base || target.startsWith(`${base}/`);
 }
 
-/**
- * Creates a folder below `hostRoot` one component at a time and refuses symlinks on the way, so
- * the root bridge cannot be led out of the share by a link the app placed there. Returns the
- * folder's real path.
- */
-export async function ensureFolder(hostRoot, host) {
-  const root = await fs.realpath(hostRoot);
-  const relative = path.posix.relative(path.posix.normalize(hostRoot), path.posix.normalize(host));
-  if (!relative || relative.startsWith("..") || path.posix.isAbsolute(relative)) {
-    throw new Error("folder is outside the allowed volume");
-  }
-  let current = root;
-  for (const part of relative.split("/")) {
-    if (!part || part === "." || part === "..") {
-      throw new Error("folder is outside the allowed volume");
-    }
-    current = path.posix.join(current, part);
-    let stat;
-    try {
-      stat = await fs.lstat(current);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      await fs.mkdir(current);
-      stat = await fs.lstat(current);
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error("folder is outside the allowed volume");
-    }
-  }
-  const real = await fs.realpath(current);
-  if (!isInside(root, real)) throw new Error("folder is outside the allowed volume");
-  return real;
-}
+const outside = () => new Error("folder is outside the allowed volume");
+const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-/** An existing folder's real path, refusing one outside `hostRoot`. */
-export async function realFolder(hostRoot, host) {
-  const root = await fs.realpath(hostRoot);
-  const real = await fs.realpath(path.posix.normalize(host));
-  const stat = await fs.stat(real);
-  const expected = path.posix.resolve(root, path.posix.relative(hostRoot, host));
-  if (!stat.isDirectory() || real !== expected || real === root || !isInside(root, real)) {
-    throw new Error("folder is outside the allowed volume");
+/** The share is a fixed Docker mount. Resolve every subsequent component against
+ * the previous descriptor, never by traversing the original pathname again. */
+export async function openFolder(root, relative = "", create = false) {
+  const parts = relative ? relative.split("/") : [];
+  if (parts.some((part) => !part || part === "." || part === "..")) throw outside();
+  const expected = path.join(await fs.realpath(root), relative);
+  let handle = await fs.open(root, flags);
+  let current = root;
+  const pinned = () => (process.platform === "linux" ? `/proc/self/fd/${handle.fd}` : current);
+  async function verify() {
+    const real =
+      process.platform === "linux" ? await fs.readlink(pinned()) : await fs.realpath(pinned());
+    if (real !== expected) throw outside();
   }
-  return real;
+  try {
+    for (const part of parts) {
+      const next = path.join(pinned(), part);
+      if (create)
+        await fs.mkdir(next).catch((error) => {
+          if (error.code !== "EEXIST") throw error;
+        });
+      const parent = handle;
+      handle = await fs.open(next, flags);
+      await parent.close();
+      current = path.join(current, part);
+    }
+    await verify();
+    return { handle, relative, path: pinned(), verify, close: () => handle.close() };
+  } catch (error) {
+    await handle.close();
+    if (["ELOOP", "ENOTDIR", "EMLINK"].includes(error.code)) throw outside();
+    throw error;
+  }
 }
