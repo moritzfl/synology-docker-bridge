@@ -9,6 +9,31 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 
 ## [Unreleased]
 
+### Security
+
+- DSM authorization checks numeric group membership, preserves multi-word group names and
+  denies access on failed privilege lookups or unreadable deny rules.
+- The web proxy runs without root privileges. Package CGIs use a private Unix socket for
+  Docker and settings operations. Apps with `webPorts` serve app traffic only on those ports.
+- Login and refresh use browser-bound POST grants. The wrapper requests logout when it detects
+  DSM sign-out. Revocation and identity changes close protected HTTP streams and WebSockets.
+- WebSocket handshakes now receive the same cookie protections as HTTP responses. The proxy
+  replaces untrusted forwarding headers with the external address and protocol from DSM nginx.
+- Bridge builds refresh Alpine security updates, including Node.js 22, OpenSSL and BusyBox.
+
+### Fixed
+
+- Settings saves detect concurrent edits, require configured checks and verify the actual
+  restart. Interrupted saves retain recovery data until the new or previous settings work.
+  Settings readable through DSM share permissions stay readable by the app after a save or
+  rollback. The default readiness check now requires an HTTP 2xx or 3xx response.
+- Output folder changes use no-replace moves within one share, report skipped names and undo
+  partial moves after a failure or interruption. Saved paths preserve quotes and backslashes.
+- Reloading an embedded DSM window requests fresh credentials from its parent.
+- Upgrades use the new app's container port. The generator rejects conflicting ports, mounts
+  and mistyped options, and preserves literal dollar signs in `appEnv`.
+- Update checks recognize Docker Hub aliases and follow relative registry pagination links.
+
 ## [0.4.2] - 2026-11-24
 
 ### Fixed
@@ -118,7 +143,8 @@ Versions up to 0.2.0 were not released on their own; AirPlay Capture 2.0.0 ships
 
 - A browser that reset a WebSocket while the app was still starting no longer stops the bridge.
 
-[Unreleased]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.1...HEAD
+[Unreleased]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.2...HEAD
+[0.4.2]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.1...0.4.2
 [0.4.1]: https://github.com/moritzfl/synology-docker-bridge/compare/0.4.0...0.4.1
 [0.4.0]: https://github.com/moritzfl/synology-docker-bridge/compare/0.3.0...0.4.0
 [0.3.0]: https://github.com/moritzfl/synology-docker-bridge/compare/d636fe8...0.3.0

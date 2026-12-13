@@ -4,10 +4,10 @@ A small, generic runtime that puts an existing Docker web UI into a DSM desktop 
 NAS-aware controls without teaching the application image anything about Synology.
 
 The application stays a normal OCI image. The bridge is an additional container in the package's
-compose project. DSM's own nginx reverse-proxies the app under
+compose project. By default, DSM's own nginx reverse-proxies the app under
 `/webman/3rdparty/<id>/proxy/`, so the desktop window uses DSM's own HTTP and HTTPS ports — no
-extra port, no firewall rule, no certificate exception. The bridge also exposes a localhost-only
-control API for the package UI.
+extra port, no firewall rule, no certificate exception. The package UI talks to the manager
+through a private Unix socket.
 
 ```
 DSM desktop icon                       Login Portal address (phones, browser tabs)
@@ -15,7 +15,7 @@ DSM desktop icon                       Login Portal address (phones, browser tab
        ├─ toolbar (administrators only): Manage ▾ (folder…, Open on phones…)
        └─ iframe: /webman/3rdparty/<id>/app.html (same origin as DSM)
             └─ iframe: /webman/3rdparty/<id>/proxy/app/
-                 └─ DSM nginx (5000/5001) ──► 127.0.0.1:<bridge-control-port>
+                 └─ DSM nginx (5000/5001) ──► 127.0.0.1:<proxy-port>
                       └─ bridge proxy ──► 127.0.0.1:<internal-port>
 ```
 
@@ -29,14 +29,14 @@ the native window chrome and the administrator's **Manage** menu.
 
 ## Why a proxy instead of publishing the app directly?
 
-- The user never sees a port, a certificate warning, or a second URL. The app behaves like a
-  first-party DSM application.
+- By default, the app opens on DSM's existing address and certificate.
 - DSM nginx terminates TLS with the existing DSM certificate, on whatever ports DSM uses.
 - The app image stays untouched and works outside Synology with `docker run -p ...`.
 - The app can use host networking (AirPlay, mDNS, DLNA) or bridge networking.
 
-The app must expose its web UI on one fixed container port, bound to localhost. The public path is
-the bridge's.
+With bridge networking, the app listens on its container interface and Docker publishes its
+web port on `127.0.0.1` on the NAS. With host networking, the app itself must bind its web UI
+to `127.0.0.1`.
 
 ## Repository layout
 
@@ -55,7 +55,7 @@ the bridge's.
 
 ## Quick start
 
-Requirements: Node.js 22 or newer (26 LTS recommended for development), Docker with buildx,
+Requirements: Node.js 22 or newer (26 LTS recommended for development), Docker with buildx and Compose,
 and `rsvg-convert` for SVG icons (`brew install librsvg`).
 
 ```sh
@@ -68,8 +68,9 @@ node packaging/generate.mjs --config examples/nginx/app.json
 The result is `packaging/dist/dsm-nginx-demo-<version>-x86_64.spk`. Install it through
 **Package Center → Manual Install**, start it, and open the desktop icon.
 
-Docker builds the images for the requested platform; the generator packages them, including
-when you supply prebuilt images. It converts Docker saves that contain OCI metadata to classic
+Docker builds the images for the requested platform. Each bridge build refreshes Alpine's
+runtime packages, including Node 22. The generator can also package prebuilt images.
+It converts Docker saves that contain OCI metadata to classic
 Docker archives for older Container Manager versions without changing the original images.
 Allow extra temporary disk space for uncompressed layers. Zstandard layers need Node.js 22.15
 or later. Use Node.js 26 for Zstandard layers with multiple frames.
@@ -131,6 +132,11 @@ Everything else has a default; `app.schema.json` documents every field. The ones
 Derived when not given: `dsmAppName` (`my-app` → `MyApp`), `container` (`id`), `bridgeImage` (`<id>-bridge:spk`).
 The generator also accepts `--arch`, `--skip-app-build`, `--skip-bridge-build`, and `--output`.
 
+Use JSON booleans and numeric ports. `internalPort`, `controlPort` and the two `webPorts` must
+be distinct and available on the NAS. Only the two `appEnv` placeholders above plus
+`${APP_INTERNAL_PORT}` and `${APP_PUBLIC_URL}` are substituted; other dollar signs are literal.
+Read-only `files` mounts cannot cover the editable settings file or the output mount.
+
 Every SPK records the framework version and commit (`0.2.0+<commit>`); the bridge logs it at start
 and reports it in its status.
 
@@ -145,10 +151,10 @@ The window is meant to behave like a first-party DSM app, so the bridge never sh
 container state or helper error code. Every text is in the user's DSM language (English or
 German).
 
-- **The window is the app**: no Restart or Open in browser button, and no "?" (DSM's help has no
-  page for packages). Users get the app edge to edge. Administrators get one **Manage ▾** button
-  with the folder (named by `outputLabel`) and **Open on phones…**; apps without a folder show
-  that one item as a plain button.
+- **The window is the app**: users get the app edge to edge. The title bar offers **Open in
+  new tab**. Administrators get **Manage ▾** with the configured settings, output folder,
+  folder access and **Open on phones…**. If only **Open on phones…** is available, it appears
+  as a plain button.
 - **Opening**: the window shows the app icon with "Starting <app>" while the container starts and
   reveals the app as soon as it answers. After two minutes it says it is taking longer than usual
   and offers Try again, but keeps waiting. If the app runs but stops answering, administrators
@@ -163,8 +169,7 @@ German).
 - **Sessions**: bridge sessions end after `sessionSeconds` of inactivity (default 8 hours) and when
   the bridge restarts. Inside the DSM window the user is still signed in to DSM, so the wrapper
   silently mints a new session; nobody sees a sign-in page in the middle of DSM.
-- There is no port setting: the app is only ever reached through DSM's own address. Copy is
-  app-neutral; nothing in the framework names a particular app.
+- The package defines the network ports. The window has no port setting.
 
 The embedded app can trigger the same handling itself: same-origin pages may post
 `{type: "bridge:reauth"}` or `{type: "bridge:unavailable"}` to `window.parent`. The bridge's own 401
@@ -217,17 +222,25 @@ The same AirPlay Capture package through DSM Login Portal on an iPhone:
   Administrators always have access.
 - The privilege is enforced on the server, not only by hiding the icon. `status.cgi` and
   `session.cgi` run as the package user, which may not call DSM's privilege API, so they read
-  DSM's rules (`/etc/synoappprivilege.db`) the way DSM applies them: rules for the user, the
+  DSM's rules (`/etc/synoappprivilege.db`): rules for the user, the
   user's groups and everyone count, a deny wins over any allow, and an address list limits a rule
-  to those addresses. Anything unreadable denies. Users without the privilege see "You do not have
+  to those addresses. Administrator membership uses the numeric GID of DSM's `administrators`
+  group. Failed group or database lookups deny access. Address rules support IPv4 addresses,
+  prefix lengths and contiguous dotted masks. Users without the privilege see "You do not have
   permission to open …" and get no session.
-- While the app is open, the window re-checks the privilege every 10 minutes in the background.
-  The bridge trusts a session only for 30 minutes after the last check and ends a user's sessions
-  as soon as a check is denied, so taking the privilege away closes an open window too.
-- The proxy path requires a bridge session. The wrapper calls `session.cgi`, which authenticates the
-  DSM user and asks the bridge for a one-time token. The browser exchanges that token for an
+- While the app is open, the wrapper checks access every 10 minutes. A privilege denial revokes
+  the user's sessions. When the wrapper detects DSM sign-out it requests logout for that browser
+  session. Changed identity or group membership closes existing protected streams and WebSockets.
+  If the window is closed or a check cannot reach the bridge, the session can still authorize
+  requests for up to 30 minutes after the last successful check. Idle connections are swept every
+  minute. Closing the window alone does not sign out.
+- The embedded wrapper requests a fresh DSM token from its parent window on each load. It posts
+  to `session.cgi`, which checks access and returns a one-use selector and an HttpOnly,
+  SameSite=Strict proof cookie. The browser posts the selector to the proxy. The proxy checks
+  the cookie and the exact DSM origin. Login and refresh grants stay out of URLs.
+  With the default routing, the proxy issues an
   HttpOnly `dsm_bridge_session` cookie on the DSM origin. The bridge never calls DSM itself.
-- The session cookie is scoped to the package's own proxy path, so several bridge packages can be
+- By default the session cookie is scoped to the package's proxy path, so several packages can be
   open side by side. It is stripped before the request reaches the app. DSM's own sign-in cookies
   (`id`, `_SSID`, …) are stripped on every proxy path too, so the app's server never sees them.
   The app still sees its own cookies; cookies it sets on an absolute path are moved under the
@@ -250,9 +263,9 @@ The same AirPlay Capture package through DSM Login Portal on an iPhone:
 - Unsafe requests on the proxy path need a matching `Origin` (or no browser `Origin` at all);
   configure `allowedOrigins` only for other browser origins trusted to act as the user. WebSocket upgrades
   are checked the same way. The app may still be framed by DSM, but not by other sites.
-- Sessions and bridge state files are private regular files; the bridge writes them through an
-  open descriptor, never through a path the package or app user could replace with a symlink.
-- Install chooses random app and control ports unless explicitly configured. Host-network apps
+- Sessions live in the proxy's memory. The manager writes recovery records as private files in
+  the package's `var` directory.
+- Install chooses random app and proxy ports unless explicitly configured. Host-network apps
   must listen on `APP_PORT` (or use an explicit matching port). Random ports reduce collisions;
   they do not authenticate listeners. A local process that learns and takes a port while its
   service is stopped can intercept traffic. Trust processes sharing the NAS network namespace.
@@ -271,8 +284,9 @@ they sit at the root of an address (`/api/`, `/static/`, `/ws/`) do not, and the
 rewrite page content. For them, `webPorts` gives the app an address of its own on DSM's web
 server, for example `https://<nas>:4387/`:
 
-- DSM's nginx listens on both ports with DSM's default certificate and forwards to the bridge, so
-  the bridge still checks every request and the app still has no port of its own on the network.
+- DSM's nginx serves the app exclusively on these ports, using DSM's default certificate for
+  HTTPS. Only the wrapper and CGIs remain on DSM's origin. The package registers neither an
+  app proxy nor a public path there.
 - The desktop window, and Login Portal, open the app there, in the same window as always: HTTPS
   when DSM was opened over HTTPS, HTTP otherwise. The session cookie is named after the package,
   since cookies do not tell ports apart.
@@ -283,8 +297,8 @@ server, for example `https://<nas>:4387/`:
 - Browsers send DSM's sign-in cookies to every port of the NAS. The bridge removes them before
   requests reach the app, and drops cookies the app tries to set under their names.
 - `publicPaths` are served there too, at the root, to visitors without a session; see below.
-- The app runs at the root of its address on the same host as DSM; script in it can still reach
-  DSM's web API from the user's browser, so the same trust applies as below.
+- A different port gives app scripts a separate browser origin. Requests to DSM are subject to
+  the browser's cross-origin rules.
 - Cookies are shared by every port of a host, so the bridge cannot isolate an app's other cookies
   from DSM or from another app on the same NAS. DSM's names and the bridge's session names are
   dropped; use a distinct hostname if apps must be isolated from each other.
@@ -293,31 +307,37 @@ server, for example `https://<nas>:4387/`:
 
 Many images read settings from a file in their data folder. `configFile` names that file, and
 administrators edit it in the window: **Manage → Settings…** (the name is `configFile.label`).
-Nobody needs File Station, a text editor package, or a terminal, and a mistake never leaves the
-app unusable:
+The bridge handles one settings save, folder change or restart at a time:
 
 - **Check first**: with `configFile.check`, saving runs that command in the app's container on the
   new text (`{file}` is its path there), before anything changes. A failing check shows its
   output next to the text, and the file stays as it was. Output of a passing check is shown as
-  notes after the app restarts.
+  notes after the app restarts. If the check cannot run, times out after 60 seconds or produces
+  more than 256 KiB of Docker output, the bridge refuses the save. The deadline bounds how long
+  the bridge waits; Docker may still be running the command.
 - **Restart and watch**: the saved file takes effect when the app restarts. The window shows the
   restart, and the bridge watches the app: it must be up and stay up for 30 seconds in the same
-  container. Up means it answers, or, with `configFile.ready`, that this command succeeds in the
-  app's container, for apps that show a maintenance page while they set up. The app has 10
+  container after its start time changes. Up means HTTP 2xx or 3xx at `appPath`, or a successful
+  `configFile.ready` command for apps that show a maintenance page while they set up. The app has 10
   minutes to get there; `configFile.timeout` gives apps that rebuild themselves on a settings
   change more, in seconds.
 - **Undo**: if it does not, the bridge puts the previous file back and restarts the app again. The
   editor reopens with the administrator's text and what the app logged, so it can be fixed.
-  The bridge keeps the previous file with the package until then, so a restart of the bridge or
-  of the NAS in between does not leave behind a file the app cannot start with.
-- Someone else saving in the meantime is detected; the editor says so instead of overwriting.
+  Before replacement the manager saves the previous contents and file metadata in
+  `var/config-job.json`. It keeps them until it confirms the new settings or the rollback.
+  On startup it checks the file version, container ID and start time to resume interrupted work.
+- The manager checks the editor's version again after validation. If recovery finds an unrelated
+  edit or a different container, it retains the record and blocks further changes. Check the
+  bridge logs and the settings file before restarting the bridge to retry recovery.
   Files larger than 256 KiB are refused, both when reading and when saving.
 - The file is the app's own: it stays in the data folder across upgrades and can still be edited
   there directly, without the check. New files are private (`0600`) and owned by the app's
   container user. If the container starts as root but the process reading settings runs as
   another user, set `configFile.owner` to that user's numeric `UID:GID` (e.g. `"1000:1000"`).
-  This changes ownership on save without widening permissions. For the default owner, the
-  container must be running if Docker specifies a user by name or a UID without a GID.
+  DSM can report mode `000` for a file the app reads through a shared folder ACL. For such
+  files owned by root or the resolved non-root app user, saves and rollbacks use a private
+  `0600` file owned by that app user. The container must be running to resolve a
+  default owner when Docker specifies a user by name or a UID without a GID.
 
 ## Updates
 
@@ -393,7 +413,7 @@ numeric ids; the bridge reads them from the container to run its check.
 
 ### Security: trust the images you package
 
-The app is served from DSM's own origin, which is what lets it sit in a DSM window without extra
+By default the app is served from DSM's own origin, which lets it sit in a DSM window without extra
 ports or certificate warnings. The flip side: script in the app runs with the same rights as DSM's
 own pages and can call DSM's web API as whoever has the window open, administrators included. A
 malicious or compromised image could change DSM settings with an administrator's session. Only
@@ -405,25 +425,35 @@ share is mounted whole and read-write beneath `/output-parent`, not only the sel
 Review an app's `app.json` like code, and do not build packages from untrusted pull
 requests: `appBuild` is a shell command on the build machine, and `files` can copy files from it.
 
-The bridge container runs as root with the Docker socket; treat it as a privileged local
-component. With `identityHeaders`, it mounts `/etc` read-only to read DSM's user database; the
-mount is broader than the one file, though the Docker socket already makes the bridge
-root-equivalent. Its control API binds `127.0.0.1` only and requires a bearer token from
-`/var/packages/<id>/var/token`.
+The bridge container has two processes. The HTTP/WebSocket proxy drops supplementary groups
+and runs as UID/GID 65534. The root manager handles Docker and filesystem operations. It sends
+the proxy session grants, identity information and revocations; the proxy can only acknowledge
+messages. The package CGIs use `/var/packages/<id>/var/control.sock` (mode `0600`) and the
+bearer token in the same directory. `controlPort` is now the loopback proxy port only.
+
+The processes share a container, mounts and host network. Treat the manager and the package
+account as privileged: Docker socket access is root-equivalent. With `identityHeaders`, the
+container also mounts `/etc` read-only to read DSM's user database. The proxy receives the
+app's identity secret and can act as a signed-in user to that app.
 
 ## What the bridge does
 
 - **Auth**: bridge sessions for HTTP and WebSocket requests on the proxy path, identity headers.
 - **Proxy**: HTTP and WebSocket, preserving the public `Host` header; strips frame-blocking
   headers and keeps the app's redirects and cookies under the proxy path.
-- **No port of its own**: DSM nginx terminates TLS and forwards to the localhost-only control port.
+- **Network**: DSM nginx terminates TLS and forwards to the localhost-only proxy port.
   An app that needs a port for its own clients (an API, a media protocol) publishes it in its
   compose service, not through the bridge.
 - **Docker**: talks to the Docker Engine API over the socket; no Docker CLI in the image.
-- **Output change**: validates the path below the output parent, stops the app, resolves both
-  folders again and refuses symlinks before moving existing entries with `mv` (cross-volume safe),
-  repoints `<parent>/.<id>-folder`, writes `.env`, and starts the app again. The container is not
-  recreated, so Container Manager keeps its IDs.
+- **Output change**: choose separate, non-nested folders in the same share. The manager pins
+  both directories, refuses symlinks in the path, stops the app and optionally moves entries
+  using Linux `renameat2` with `RENAME_NOREPLACE`. Existing names stay in the old folder and
+  the window reports the skipped count. Cross-filesystem moves and unsupported filesystems
+  fail. The manager repoints `<parent>/.<id>-folder`, writes `.env` and starts the same container.
+  On failure or interruption it uses `var/output-job.json` to reverse moves. Recovery checks
+  the container and both directory identities before moving files back. If a conflict prevents
+  recovery, the app may remain stopped. Preserve both folders and the journal, check the logs,
+  resolve the conflict and restart the bridge to retry.
 - **Restart**: restarts the app container.
 - **Settings**: reads and writes the app's settings file, runs its check in the app's container
   (Docker exec), and restores the previous file when the app does not come back.
@@ -444,13 +474,14 @@ root-equivalent. Its control API binds `127.0.0.1` only and requires a bearer to
   output share's real path from that link at start.
 - `data-share` declares the package's own share (admin-only) and the output share; DSM creates
   either when missing and keeps both on uninstall.
-- `preupgrade` saves `.env`; `postupgrade` restores it and updates image tags.
+- `preupgrade` saves `.env`; `postupgrade` updates image tags and uses the new package's
+  container port. In host mode the app and proxy target use the same host port.
 - `start-stop-status` waits up to a minute for both containers and never fails the package start.
 - `install_dep_packages="ContainerManager"` makes DSM start the package after the Docker daemon is
   ready. Without it the project start worker runs too early and marks the package broken.
 - The `docker-project` worker preloads `image.tar` (app + bridge) and manages the compose project.
-- The `web-config` worker registers `config/dsm.bridge.conf` in DSM nginx, so the proxy path works
-  on whatever ports DSM uses, and registers the Login Portal application. DSM's app-portal worker
+- The `web-config` worker registers `config/dsm.bridge.conf` or, for `webPorts`, only
+  `config/server.bridge.conf` in DSM nginx, plus the Login Portal application. DSM's app-portal worker
   needs the files named after the package and an `alternatePort` entry, or the package fails to
   start.
 - The bridge keeps Container Manager's per-container config IDs in sync. DSM recreates containers
@@ -465,10 +496,13 @@ Virtual DSM 7.2.2 uses Linux 4.4.
 
 - `npm ci` installs the formatting tool. Run `npm run format` to apply Prettier and
   `npm run format:check` to check formatting as CI does. DSM packaging templates are excluded.
-- `npm test`: bridge sessions, identity, cookies, Docker API mapping, image cleanup, path
-  validation; the generator's rendering, shell syntax, JSON, switches, and text coverage.
-- `test/e2e/`: real installs and window tests on Virtual DSM 7.2.2 over HTTP and HTTPS, with only
-  DSM's ports exposed. DSM's AppWindow, file chooser, Login Portal and CGI environment are
+- `npm test`: bridge sessions, identity, cookies, proxy integration, Docker API mapping, recovery,
+  image cleanup, path validation; generator rendering, shell syntax, JSON, switches and text
+  coverage. On Linux, run `cc -Os -Wall -Werror -o bridge/rename-exclusive bridge/rename-exclusive.c`
+  first to include the folder migration tests. Docker builds this helper automatically.
+- `test/e2e/`: real installs and window tests on Virtual DSM 7.2.2 over HTTP and HTTPS. By
+  default only DSM's ports are exposed; `compose.ports.yaml` adds the dedicated-port demo.
+  DSM's AppWindow, file chooser, Login Portal and CGI environment are
   DSM-internal; re-run the round for each DSM version you target.
 - Real phones: the Home Screen name and icon are checked in an emulated iPhone; check a real one
   when it matters.
