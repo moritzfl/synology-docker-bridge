@@ -97,6 +97,9 @@ test("Compose substitutes bridge placeholders but leaves ordinary app values lit
     containerPort: 8123,
     appEnv: {
       NOTE: "$HOME ${LOCAL:-other} $$ ${APP_CONTAINER_PORT}",
+      LIBRARY: "${APP_OUTPUT_CONTAINER_DIR:-/output-parent/recordings}",
+      FALLBACK: "${APP_PUBLIC_URL:-/local}",
+      NESTED: "${APP_PUBLIC_URL:-${HOME}}",
       FLAG: false,
       COUNT: 3,
     },
@@ -114,7 +117,14 @@ test("Compose substitutes bridge placeholders but leaves ordinary app values lit
         "--format",
         "json",
       ],
-      { env: { ...process.env, APP_CONTAINER_PORT: "9012" } },
+      {
+        env: {
+          ...process.env,
+          APP_CONTAINER_PORT: "9012",
+          APP_OUTPUT_CONTAINER_DIR: "/output-parent/.current",
+          APP_PUBLIC_URL: "",
+        },
+      },
     ),
   );
   const app = model.services.app;
@@ -124,6 +134,12 @@ test("Compose substitutes bridge placeholders but leaves ordinary app values lit
     "$HOME ${LOCAL:-other} $$ 9012",
   );
   assert.equal(app.environment.FLAG, "false");
+  assert.equal(app.environment.LIBRARY, "/output-parent/.current");
+  assert.equal(app.environment.FALLBACK, "/local");
+  assert.equal(
+    app.environment.NESTED.replaceAll("$$", () => "$"),
+    "${APP_PUBLIC_URL:-${HOME}}",
+  );
   assert.equal(app.environment.COUNT, "3");
   assert.equal(app.ports[0].target, 9012);
 });

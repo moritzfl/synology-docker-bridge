@@ -897,9 +897,11 @@ export function resolve(raw, configDir) {
     ...(config.hostTimezone === false ? {} : { TZ: "${APP_TZ:-Etc/UTC}" }),
   };
   for (const [key, value] of Object.entries(config.appEnv || {})) {
+    // Older packages include a literal Compose fallback, e.g. a default output path.
+    // Never let Compose expand arbitrary host variables or nested defaults.
     appEnv[key] = String(value)
       .replace(
-        /\$(?!\{APP_(?:CONTAINER_PORT|INTERNAL_PORT|PUBLIC_URL|OUTPUT_CONTAINER_DIR)\})/g,
+        /\$(?!\{APP_(?:CONTAINER_PORT|INTERNAL_PORT|PUBLIC_URL|OUTPUT_CONTAINER_DIR)(?::-[^${}]*)?\})/g,
         "$$$$",
       )
       .replaceAll("${APP_CONTAINER_PORT}", `\${APP_CONTAINER_PORT:-${config.containerPort}}`)

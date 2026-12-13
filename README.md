@@ -134,7 +134,8 @@ The generator also accepts `--arch`, `--skip-app-build`, `--skip-bridge-build`, 
 
 Use JSON booleans and numeric ports. `internalPort`, `controlPort` and the two `webPorts` must
 be distinct and available on the NAS. Only the two `appEnv` placeholders above plus
-`${APP_INTERNAL_PORT}` and `${APP_PUBLIC_URL}` are substituted; other dollar signs are literal.
+`${APP_INTERNAL_PORT}` and `${APP_PUBLIC_URL}` are substituted. Each accepts a literal
+fallback such as `${APP_PUBLIC_URL:-/local}`. Other dollar signs are literal.
 Read-only `files` mounts cannot cover the editable settings file or the output mount.
 
 Every SPK records the framework version and commit (`0.2.0+<commit>`); the bridge logs it at start
